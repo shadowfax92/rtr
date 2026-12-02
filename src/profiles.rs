@@ -11,12 +11,12 @@ use crate::paths::Paths;
 use crate::tool_specs;
 
 pub fn render_profile(
-    tool: &str,
+    spec: &tool_specs::ToolSpec,
     profile_name: &str,
     profile: &Profile,
-    native_home_env: &str,
     native_home: &Path,
 ) -> String {
+    let tool = spec.name;
     let mut out = format!(
         "{tool}/{profile_name}\n  enabled: {}\n  bypass: {}\n",
         profile.enabled, profile.bypass
@@ -26,12 +26,13 @@ pub fn render_profile(
     }
     if profile.bypass {
         out.push_str(&format!(
-            "  bypass effect: runs use the default {tool} home (no {native_home_env})\n"
+            "  bypass effect: runs use the default {tool} home (no {})\n",
+            spec.home_selector()
         ));
     }
     out.push_str(&format!(
-        "  native home: {native_home_env}={}\n",
-        native_home.display()
+        "  native home: {}\n",
+        spec.describe_home(native_home)
     ));
     out
 }
@@ -47,10 +48,9 @@ pub fn run_show_profile(paths: &Paths, tool_name: &str, profile_name: &str) -> R
     print!(
         "{}",
         render_profile(
-            tool_name,
+            spec,
             profile_name,
             profile,
-            spec.native_home_env,
             &paths.profile_home_dir(tool_name, profile_name),
         )
     );
@@ -708,10 +708,9 @@ mod tests {
 
         let profile = cfg.tool("codex").unwrap().profiles.get("personal").unwrap();
         let shown = render_profile(
-            "codex",
+            &tool_specs::CODEX,
             "personal",
             profile,
-            "CODEX_HOME",
             Path::new("/state/homes/codex/personal"),
         );
         assert!(shown.contains("CODEX_HOME=/state/homes/codex/personal"));
@@ -757,10 +756,9 @@ mod tests {
         );
 
         let shown = render_profile(
-            "codex",
+            &tool_specs::CODEX,
             "personal",
             &cfg.tool("codex").unwrap().profiles["personal"],
-            "CODEX_HOME",
             Path::new("/state/homes/codex/personal"),
         );
         assert!(shown.contains("  bypass: true\n"), "{shown}");
@@ -782,6 +780,51 @@ mod tests {
             status.contains("work [disabled, bypassed]: /state/homes/codex/work"),
             "{status}"
         );
+    }
+
+    #[test]
+    fn agy_profile_views_name_the_home_flag_instead_of_a_variable() {
+        let cfg = Config::parse(
+            "[tools.agy]\ncommand=[\"agy\"]\n[tools.agy.profiles.work]\n[tools.agy.profiles.home]\nbypass = true\n",
+        )
+        .unwrap();
+        let profiles = &cfg.tool("agy").unwrap().profiles;
+
+        let shown = render_profile(
+            &tool_specs::AGY,
+            "work",
+            &profiles["work"],
+            Path::new("/state/homes/agy/work"),
+        );
+        assert!(
+            shown.contains("  native home: /state/homes/agy/work (agy --app_data_dir)\n"),
+            "{shown}"
+        );
+        assert!(!shown.contains("bypass effect"), "{shown}");
+
+        let bypassed = render_profile(
+            &tool_specs::AGY,
+            "home",
+            &profiles["home"],
+            Path::new("/state/homes/agy/home"),
+        );
+        assert!(
+            bypassed.contains("runs use the default agy home (no --app_data_dir)"),
+            "{bypassed}"
+        );
+
+        // rtr reads no AGY usage state, so both rows show an unknown balance.
+        let list = crate::profile_overview::render(
+            &cfg,
+            Some(&crate::usage::Stats::new()),
+            "all time",
+            crate::output::Style::default(),
+        )
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+        assert!(list.contains("work enabled isolated 50% 0 0 -"), "{list}");
+        assert!(list.contains("home enabled bypassed 50% 0 0 -"), "{list}");
     }
 
     #[test]

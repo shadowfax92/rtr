@@ -15,12 +15,13 @@
 | `conversation_command` | Human/JSON rendering and direct-open versus picker dispatch |
 | `picker` | Terminal input/layout, parallel term matching, preview excerpts, and launch descriptions |
 | `session_index` | Private persistent metadata/dialogue projections, append checkpoints, and concurrent cache publication |
-| `tool_specs` | Native-home variables and skills relocation policy per tool |
+| `tool_specs` | Per-tool native contract: `NativeHome` (environment variables, or AGY's relative `--app_data_dir` flag plus fixed variables and build markers), resume arguments, and skills policy |
+| `native_guard` | Static check that the configured AGY executable contains its isolation switches, remembered per file identity in `verified-builds.json` |
 | `selection` | Exact percentage allocation, enabled-profile validation, and equal/weighted rotation |
 | `state` | Locked, atomic rotation cursor and weighted score persistence |
 | `weights` | Percentage CLI transactions and shared allocation presentation |
 | `paths` | Config/state resolution, private directories, safe profile paths |
-| `runner` | Profile creation/repair, native-home preparation, skills refresh, direct child execution |
+| `runner` | Profile creation/repair, native-home preparation (`NativeLaunch`), reserved-flag check, skills refresh, direct child execution |
 | `profiles` | Profile show/status, policy changes, and confirmed exact-home removal |
 | `profile_overview` | Current profile state joined with recorded usage for `ls` |
 | `output` | Shared inspection color policy, semantic styles, and visible-width padding |
@@ -35,8 +36,13 @@ CLI
      ├─ Config::load
      ├─ tool_specs::get
      ├─ quota::choose (tentative selection + destination tail preflight)
-     ├─ Paths::ensure_profile_home_dir
-     ├─ sync_profile_skills
+     ├─ prepare_native_profile_launch (skipped when bypassed)
+     │   ├─ native_guard::verify_isolation_support (AGY only; reads, never runs)
+     │   ├─ Paths::ensure_profile_home_dir
+     │   ├─ sync_profile_startup (copy / skills)
+     │   └─ NativeLaunch { env, arg_prefix }
+     ├─ reject_reserved_home_flag (AGY: no user --app_data_dir)
+     ├─ argv = command + arg_prefix + merged args
      ├─ tokio::process::Command::spawn + signal-aware wait
      └─ usage::append_event
 ```
@@ -185,6 +191,7 @@ inside `command`. The runner also adds the tool-specific identity variables:
 |---|---|
 | Claude | `CLAUDE_CONFIG_DIR`, `CLAUDE_SECURESTORAGE_CONFIG_DIR` |
 | Codex | `CODEX_HOME` |
+| AGY | Leading `--app_data_dir=<home relative to ~/.gemini>` argument, plus `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true` |
 
 The child inherits stdio and its numeric exit status. rtr forwards SIGINT,
 SIGTERM, SIGHUP, and SIGQUIT received while waiting. On Unix, signal exits use
@@ -206,6 +213,13 @@ Codex keeps `HOME` and the working directory. Its canonical
 distinct legacy or configured root into the selected home while excluding
 source `.system` and preserving Codex's generated `.system` cache.
 
+AGY also keeps `HOME`. Its home flag is computed lexically, because AGY joins
+the value onto `$HOME/.gemini` and cleans it before touching the filesystem. The
+flag is placed before configured and runtime arguments; since AGY's parser lets
+the last copy win, the runner refuses any other `--app_data_dir` on an isolated
+launch. AGY receives no skills refresh. Bypassed launches pass no prefix and
+remove the force variable, so AGY uses its default home and keychain sign-in.
+
 ## Filesystem Contract
 
 ```text
@@ -215,11 +229,13 @@ $RTR_CONFIG_DIR/
 $RTR_STATE_DIR/
 ├── homes/
 │   ├── claude/<profile>/      # config and secure-storage namespace
-│   └── codex/<profile>/
+│   ├── codex/<profile>/
+│   └── agy/<profile>/         # AGY app data + antigravity-oauth-token
 ├── session-index/          # disposable private catalog + dialogue shards
 ├── state.toml             # legacy-compatible scheduler only
 ├── quota.json             # limits and recovery watermarks
 ├── fork-origins.json      # copied-history ownership boundaries
+├── verified-builds.json   # AGY executables that passed native_guard
 └── usage.jsonl
 ```
 
@@ -231,6 +247,14 @@ Recursive removal rejects symlinked path components instead of following them.
 ## Failure Boundaries
 
 - Config and profile validation happen before filesystem or process changes.
+- The AGY build guard runs before the profile home is created. A build without
+  the isolation switches, an unreadable file, or a wrapper script fails closed
+  with a pointer to `rtr bypass`; a missing executable falls through to the
+  normal spawn error. A failed write to `verified-builds.json` only costs a
+  rescan.
+- A user-supplied `--app_data_dir` on an isolated AGY launch fails before spawn.
+- A missing `antigravity-oauth-token` after an AGY `add` or `fix` sign-in run is
+  a warning, not an error, because API-key sign-ins never write it.
 - Profile removal updates config before deleting the home, so a deletion error
   can leave only recoverable orphaned state, never a configured profile whose
   credentials were already destroyed.
@@ -258,6 +282,13 @@ behavior, exact-home removal, config editor status, repair isolation, exit
 mapping, error recording, real PTY picker key semantics and terminal restoration,
 exact archived-profile opens, and
 absence of extra run artifacts.
+
+AGY tests never run the real `agy`. `native_guard` unit tests use small
+executables that do or do not contain the markers. Smoke tests launch a stub
+`agy` shell script with temporary `RTR_CONFIG_DIR`, `RTR_STATE_DIR`, and `HOME`
+and assert the leading relative `--app_data_dir`, the force variable, an
+unchanged `HOME`, bypass behavior, rotation between homes, exact-home removal,
+and the missing sign-in warning.
 
 
 ## Quota failover

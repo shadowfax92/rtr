@@ -2,7 +2,7 @@
 
 ## Goal
 
-rtr launches Claude Code and Codex with complete, isolated subscription state
+rtr launches Claude Code, Codex, and AGY with complete, isolated subscription state
 while keeping the underlying CLIs in charge of authentication, settings,
 sessions, terminal behavior, and runtime arguments.
 
@@ -13,6 +13,8 @@ One subscription profile owns one native tool home:
 - Codex: `CODEX_HOME=<state>/homes/codex/<profile>`
 - Claude: `CLAUDE_CONFIG_DIR=<state>/homes/claude/<profile>`
 - Claude secure storage: `CLAUDE_SECURESTORAGE_CONFIG_DIR=<same profile home>`
+- AGY: `--app_data_dir=<state>/homes/agy/<profile>`, passed relative to
+  `~/.gemini`, plus `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true`
 
 This boundary includes more than an access token. It keeps refresh state,
 account metadata, tool settings, sessions, and tool-owned files together. rtr
@@ -23,6 +25,22 @@ Claude's config directory owns user settings, app state, session history,
 plugins, and side-by-side account context. Claude Code 2.1.205 also lets the
 secure-storage path qualify the macOS Keychain service, so rtr pins both Claude
 variables to the selected native boundary without accessing credentials.
+
+AGY documents no home variable and by default keeps its Google sign-in in one
+macOS keychain item shared by every launch under the same login. Two
+undocumented switches move its app data and its sign-in token into the profile
+home, so an AGY profile is the same shape as a Codex home holding `auth.json`.
+The boundary is narrower than Claude's or Codex's: `~/.gemini/config/`, plugin
+and MCP-server sign-ins, and a saved Gemini API key stay shared (see
+[Verified AGY Contract](#verified-agy-contract)). Overriding `HOME` was rejected
+because it would not separate the keychain item and would break git, ssh, and gh
+for commands the agent runs.
+
+`tool_specs::NativeHome` is the seam. Claude and Codex are `Env` homes; AGY is a
+`RelativeFlag` home that adds a leading argument and fixed variables. The runner
+turns either into one `NativeLaunch` (environment plus argument prefix), so
+selection, weights, enable/disable, bypass, `rm`, `paths`, and usage stay
+tool-agnostic.
 
 ## Launch Flow
 
@@ -166,6 +184,51 @@ Codex's generated `.system` cache, and rolls back if staged installation fails.
 - [Authentication](https://code.claude.com/docs/en/team) documents macOS
   Keychain storage and config-directory credential files on Linux and Windows.
 
+## Verified AGY Contract
+
+**Documented by Google.** The
+[CLI reference](https://antigravity.google/docs/cli/reference.md) names
+`~/.gemini/antigravity-cli/settings.json` and says sign-out purges tokens from
+the secure keyring. `agy --help` documents `--model`, `--effort`, `--mode`,
+`--dangerously-skip-permissions`, `-c/--continue`, `-r/--resume <id>`, and
+`-p/--print <prompt>`. Nothing documented relocates AGY's state or selects an
+account.
+
+**Verified by rtr on AGY 1.5.22**, by probing the binary in a sandbox with a
+throwaway `HOME` and no outside network:
+
+- `--app_data_dir=<relative path>` is a defined flag. It moves the whole app-data
+  directory (settings, conversations, history, logs) to `~/.gemini/<path>`.
+  Absolute values are rejected; `..` is accepted, so the directory can sit under
+  `$RTR_STATE_DIR`. Repeats are accepted and the last one wins.
+- `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true` makes AGY load, save, update, and
+  remove its Google sign-in token only at
+  `<app data dir>/antigravity-oauth-token`, with no keyring attempt. AGY logs
+  `Using file-based token storage because AGY_CLI_FORCE_FILE_TOKEN_STORAGE is set`.
+- `ANTIGRAVITY_APP_DATA_DIR` and `JETSKI_APP_DATA_DIR` do not relocate state.
+- AGY parses Go-style flags: `-model` equals `--model`, `=` and spaced values
+  both work, and parse errors exit 2 before starting.
+
+Both switches are undocumented: absent from `agy --help`, the public docs, and
+the changelog. If a later build drops the flag, AGY exits 2 before starting. If
+it drops the variable, AGY would silently return to the shared keychain sign-in,
+so `native_guard` refuses an isolated launch unless the executable contains the
+variable name, the log line above, and the flag's validation message. After a
+sign-in run, a missing token file produces a warning.
+
+**Not verified.** A live Google sign-in round trip in file mode (it needs a real
+account; the owner's first `rtr add agy <name>` is that test). Background
+services such as `agy remote-control` started from a profile. Any AGY version
+other than 1.5.22.
+
+**Still shared across AGY profiles** under the same macOS login:
+`~/.gemini/config/` (skills, plugins, MCP servers, rules, projects); plugin and
+MCP-server sign-ins (keychain service `antigravity.plugins`, plus
+`~/Library/Application Support/antigravity/credential-user-scope`); and an API
+key saved through AGY's Gemini-API-key sign-in. rtr cannot read AGY's usage
+limits, so AGY profiles get rotation and weights but no quota routing, and no
+conversation catalog.
+
 ## State and Concurrency
 
 Config remains hand-editable and is never rewritten during launch. Mutable
@@ -197,7 +260,8 @@ rejects symlink components and tightens permissions to `0700`.
 ## Configuration Philosophy
 
 The schema contains only behavior the launcher uses: commands, skills sources,
-profiles, profile enablement, and percentage shares. Unknown fields fail deserialization so stale
+profiles, profile enablement, and percentage shares. A `skills_source` on
+`[tools.agy]` is rejected because AGY never reads a copied skills tree. Unknown fields fail deserialization so stale
 or misspelled settings cannot look active while doing nothing.
 
 

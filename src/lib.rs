@@ -1,4 +1,4 @@
-//! rtr — native profile launcher for Claude Code and Codex.
+//! rtr — native profile launcher for Claude Code, Codex, and AGY.
 
 pub mod cli;
 mod codex_history;
@@ -9,6 +9,7 @@ mod conversation_transfer;
 pub mod conversations;
 mod file_lock;
 mod launch_settings;
+mod native_guard;
 mod native_usage;
 pub mod output;
 pub mod paths;
@@ -68,6 +69,15 @@ pub async fn run() -> Result<()> {
         Cmd::Codex(args) => {
             let code =
                 runner::run_subscription_tool(&paths, "codex", args.profile.as_deref(), &args.args)
+                    .await?;
+            if code != 0 {
+                std::process::exit(code);
+            }
+            Ok(())
+        }
+        Cmd::Agy(args) => {
+            let code =
+                runner::run_subscription_tool(&paths, "agy", args.profile.as_deref(), &args.args)
                     .await?;
             if code != 0 {
                 std::process::exit(code);

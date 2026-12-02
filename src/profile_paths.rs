@@ -60,7 +60,9 @@ pub fn discover(paths: &Paths) -> Result<ProfilePaths> {
             profiles.push(ProfilePathRecord {
                 tool: spec.name.to_string(),
                 profile: profile_name.clone(),
-                home_env: spec.native_home_env.to_string(),
+                // AGY has no home variable; its record names the flag RTR
+                // passes, whose value is this home relative to `~/.gemini`.
+                home_env: spec.home_selector().to_string(),
                 home,
                 enabled: profile.enabled,
                 bypass: profile.bypass,
@@ -223,6 +225,31 @@ command = ["claude"]
         assert!(!disabled.enabled);
         assert!(!disabled.bypass);
         assert!(!disabled.exists);
+    }
+
+    #[test]
+    fn agy_records_name_the_home_flag_and_an_rtr_owned_home() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = test_paths(temp.path());
+        write_config(
+            &paths,
+            "[tools.agy]\ncommand = [\"agy\"]\n[tools.agy.profiles.work]\n",
+        );
+
+        let inventory = discover(&paths).unwrap();
+        let [record] = inventory.profiles.as_slice() else {
+            panic!("expected one record: {:?}", inventory.profiles);
+        };
+        assert_eq!(
+            (record.tool.as_str(), record.profile.as_str()),
+            ("agy", "work")
+        );
+        assert_eq!(record.home_env, "--app_data_dir");
+        assert_eq!(
+            Path::new(&record.home),
+            paths.state_dir.join("homes/agy/work")
+        );
+        assert!(!record.exists);
     }
 
     #[test]

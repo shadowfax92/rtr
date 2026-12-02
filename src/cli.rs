@@ -1,11 +1,12 @@
-//! Command-line surface for rtr's native Claude and Codex profile launcher.
+//! Command-line surface for rtr's native Claude Code, Codex, and AGY profile launcher.
 
 use crate::output::ColorArgs;
 use clap::{Args, Parser, Subcommand};
 
 const TOP_LEVEL_LONG_ABOUT: &str = "\
-Run Claude Code or Codex through named native homes. Each profile keeps its own
-auth, settings, sessions, and skills. rtr launches the real CLI directly.
+Run Claude Code, Codex, or AGY (the Antigravity CLI) through named native homes.
+Each profile keeps its own auth, settings, sessions, and skills. rtr launches
+the real CLI directly.
 
 Shortest path:
   rtr init
@@ -13,6 +14,7 @@ Shortest path:
   rtr add codex personal
   rtr claude -p work [claude args...]
   rtr codex -p personal [codex args...]
+  rtr agy -p work [agy args...]
 
 Omit --profile to rotate through enabled profiles:
   rtr codex
@@ -55,7 +57,7 @@ Search every native conversation (Enter forks; Ctrl-R resumes):
 #[command(
     name = "rtr",
     version,
-    about = "Native profile launcher for Claude Code and Codex",
+    about = "Native profile launcher for Claude Code, Codex, and AGY",
     long_about = TOP_LEVEL_LONG_ABOUT
 )]
 pub struct Cli {
@@ -87,16 +89,29 @@ With -p, rtr uses that profile and leaves rotation unchanged. Without
 -p, rtr uses the next enabled Codex profile according to rtr weight shares.
 Remaining arguments are passed to Codex.")]
     Codex(ToolRunArgs),
-    /// Create a Claude/Codex profile and launch the tool to sign in.
+    /// Launch AGY (the Antigravity CLI) with a selected subscription profile.
+    #[command(long_about = "\
+Launch AGY (the Antigravity CLI) in one configured profile.
+
+With -p, rtr uses that profile and leaves rotation unchanged. Without
+-p, rtr uses the next enabled AGY profile according to rtr weight shares.
+Remaining arguments are passed to AGY.
+
+Each profile gets its own AGY app-data directory and sign-in file; skills,
+plugins, and MCP servers in ~/.gemini/config stay shared. rtr owns -p before
+--, so AGY's own -p/--print must follow --:
+  rtr agy -p work -- -p \"prompt\"")]
+    Agy(ToolRunArgs),
+    /// Create a Claude/Codex/AGY profile and launch the tool to sign in.
     #[command(override_usage = "add <TOOL> [PROFILE] [-p <NAME>]")]
     Add {
-        /// Tool to add: claude or codex.
+        /// Tool to add: claude, codex, or agy.
         tool: String,
         /// Profile name to create.
         #[command(flatten)]
         profile: ProfileArgs,
     },
-    /// Delete a Claude/Codex profile and its native home.
+    /// Delete a Claude/Codex/AGY profile and its native home.
     #[command(long_about = "\
 Delete one configured profile and its native home.
 
@@ -104,7 +119,7 @@ This permanently deletes auth and sessions stored in that profile. rtr prints
 the exact home path and asks for confirmation unless --yes is supplied.")]
     #[command(override_usage = "rm <TOOL> [PROFILE] [-p <NAME>]")]
     Rm {
-        /// Tool to remove from: claude or codex.
+        /// Tool to remove from: claude, codex, or agy.
         tool: String,
         /// Profile name to delete.
         #[command(flatten)]
@@ -133,7 +148,7 @@ rtr removes recognized stale credential locks from only that profile home, then
 launches the configured tool there. This leaves rotation unchanged.")]
     #[command(override_usage = "fix <TOOL> [PROFILE] [-p <NAME>]")]
     Fix {
-        /// Tool to repair: claude or codex.
+        /// Tool to repair: claude, codex, or agy.
         tool: String,
         /// Existing profile name to repair.
         #[command(flatten)]
@@ -148,7 +163,7 @@ Its native home, sign-in, and skills were kept while disabled, so no new
 sign-in is needed. Already enabled is a success.")]
     #[command(override_usage = "enable <TOOL> [PROFILE] [-p <NAME>]")]
     Enable {
-        /// Tool to enable: claude or codex.
+        /// Tool to enable: claude, codex, or agy.
         tool: String,
         /// Profile name to enable.
         #[command(flatten)]
@@ -163,7 +178,7 @@ sign-in, and skills stay in place. Disabled profiles are skipped by rotation
 and rejected by --profile until re-enabled. Already disabled is a success.")]
     #[command(override_usage = "disable <TOOL> [PROFILE] [-p <NAME>]")]
     Disable {
-        /// Tool to disable: claude or codex.
+        /// Tool to disable: claude, codex, or agy.
         tool: String,
         /// Profile name to disable.
         #[command(flatten)]
@@ -173,13 +188,12 @@ and rejected by --profile until re-enabled. Already disabled is a success.")]
     #[command(long_about = "\
 Bypass one profile's isolated native home as <tool> <name>.
 
-Runs keep selecting the profile normally. They launch with the
-default Claude or Codex home and no rtr-managed native-home environment
-override. Already bypassed is a success. The setting persists until
-`rtr unbypass`.")]
+Runs keep selecting the profile normally. They launch with the default
+Claude, Codex, or AGY home and no rtr-managed native-home override.
+Already bypassed is a success. The setting persists until `rtr unbypass`.")]
     #[command(override_usage = "bypass <TOOL> [PROFILE] [-p <NAME>]")]
     Bypass {
-        /// Tool to bypass: claude or codex.
+        /// Tool to bypass: claude, codex, or agy.
         tool: String,
         /// Profile name to bypass.
         #[command(flatten)]
@@ -193,7 +207,7 @@ Future runs use the profile's isolated native home again. Selection and
 rotation are unchanged. Already unbypassed is a success.")]
     #[command(override_usage = "unbypass <TOOL> [PROFILE] [-p <NAME>]")]
     Unbypass {
-        /// Tool to restore: claude or codex.
+        /// Tool to restore: claude, codex, or agy.
         tool: String,
         /// Profile name to restore.
         #[command(flatten)]
@@ -265,7 +279,7 @@ the native tool. Enter resumes; Ctrl-F forks explicitly.")]
     /// Show one configured profile.
     #[command(override_usage = "show <TOOL> [PROFILE] [-p <NAME>]")]
     Show {
-        /// Tool to inspect: claude or codex.
+        /// Tool to inspect: claude, codex, or agy.
         tool: String,
         /// Profile name to inspect.
         #[command(flatten)]
@@ -318,7 +332,7 @@ impl ProfileArgs {
 
 #[derive(Args, Debug)]
 pub struct WeightArgs {
-    /// Tool to inspect or change: claude or codex.
+    /// Tool to inspect or change: claude, codex, or agy.
     pub tool: Option<String>,
     /// Whole percentage, optionally followed by %.
     #[arg(value_parser = parse_percent, requires_all = ["tool", "profile"])]
@@ -451,7 +465,10 @@ where
 /// Keep rtr's profile selector parseable when shell aliases prepend native
 /// tool arguments to an invocation, without weakening the `--` boundary.
 fn normalize_tool_run_args_for_clap(raw: Vec<String>) -> Vec<String> {
-    if !matches!(raw.first().map(String::as_str), Some("claude" | "codex")) {
+    if !matches!(
+        raw.first().map(String::as_str),
+        Some("claude" | "codex" | "agy")
+    ) {
         return raw;
     }
 
@@ -632,6 +649,37 @@ mod tests {
             }
             other => panic!("expected Claude, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn agy_profile_is_wrapper_owned_and_print_follows_the_delimiter() {
+        for raw in [
+            &["agy", "-p", "work", "--model", "m"][..],
+            &["agy", "--model", "m", "-p", "work"],
+        ] {
+            match parse_from(raw.iter().copied()).cmd {
+                Cmd::Agy(args) => {
+                    assert_eq!(args.profile.as_deref(), Some("work"), "{raw:?}");
+                    assert_eq!(args.args, v(&["--model", "m"]), "{raw:?}");
+                }
+                other => panic!("expected Agy, got {other:?}"),
+            }
+        }
+
+        match parse_from(["agy", "-p", "work", "--", "-p", "hi"]).cmd {
+            Cmd::Agy(args) => {
+                assert_eq!(args.profile.as_deref(), Some("work"));
+                assert_eq!(args.args, v(&["-p", "hi"]));
+            }
+            other => panic!("expected Agy, got {other:?}"),
+        }
+
+        let help = help_for(&["agy"]);
+        assert!(help.contains("~/.gemini/config stay shared"), "{help}");
+        assert!(help.contains("rtr agy -p work -- -p \"prompt\""), "{help}");
+        // AGY conversations are not indexed, so conversation commands keep
+        // rejecting it rather than returning an empty catalog.
+        assert!(Cli::try_parse_from(["rtr", "sessions", "-t", "agy"]).is_err());
     }
 
     #[test]
@@ -892,7 +940,7 @@ mod tests {
         assert!(claude.contains("leaves rotation unchanged"), "{claude}");
 
         let add = help_for(&["add"]);
-        assert!(add.contains("Tool to add: claude or codex"), "{add}");
+        assert!(add.contains("Tool to add: claude, codex, or agy"), "{add}");
         assert!(
             add.contains("Profile name (also accepted with -p/--profile)"),
             "{add}"
@@ -940,7 +988,7 @@ mod tests {
     fn profile_command_help_describes_the_flag_style() {
         let disable = help_for(&["disable"]);
         assert!(
-            disable.contains("Tool to disable: claude or codex"),
+            disable.contains("Tool to disable: claude, codex, or agy"),
             "{disable}"
         );
         assert!(
@@ -955,7 +1003,7 @@ mod tests {
 
         let enable = help_for(&["enable"]);
         assert!(
-            enable.contains("Tool to enable: claude or codex"),
+            enable.contains("Tool to enable: claude, codex, or agy"),
             "{enable}"
         );
         assert!(
@@ -966,7 +1014,10 @@ mod tests {
         assert!(enable.contains("Already enabled is a success"), "{enable}");
 
         let show = help_for(&["show"]);
-        assert!(show.contains("Tool to inspect: claude or codex"), "{show}");
+        assert!(
+            show.contains("Tool to inspect: claude, codex, or agy"),
+            "{show}"
+        );
         assert!(
             show.contains("Profile name (also accepted with -p/--profile)"),
             "{show}"
@@ -982,19 +1033,19 @@ mod tests {
     fn bypass_help_describes_default_home_and_persisted_undo() {
         let bypass = help_for(&["bypass"]);
         assert!(
-            bypass.contains("Tool to bypass: claude or codex"),
+            bypass.contains("Tool to bypass: claude, codex, or agy"),
             "{bypass}"
         );
         assert!(
             bypass.contains("Profile name (also accepted with -p/--profile)"),
             "{bypass}"
         );
-        assert!(bypass.contains("default Claude or Codex home"), "{bypass}");
+        assert!(bypass.contains("Claude, Codex, or AGY home"), "{bypass}");
         assert!(bypass.contains("Already bypassed is a success"), "{bypass}");
 
         let unbypass = help_for(&["unbypass"]);
         assert!(
-            unbypass.contains("Tool to restore: claude or codex"),
+            unbypass.contains("Tool to restore: claude, codex, or agy"),
             "{unbypass}"
         );
         assert!(
