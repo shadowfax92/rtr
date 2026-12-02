@@ -1888,7 +1888,12 @@ struct AgyRun {
 impl AgyHarness {
     fn new() -> Self {
         let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().to_path_buf();
+        // Canonical root: a stub resolves `$HOME/.gemini/<value>` with the
+        // shell, which follows `..` physically, while AGY cleans it lexically.
+        // The two agree only when HOME has no symlinked component (macOS temp
+        // dirs sit behind `/var -> /private/var`). The symlinked case is
+        // covered by runner's `relative_native_home` unit test.
+        let root = temp.path().canonicalize().unwrap();
         let home = root.join("home");
         std::fs::create_dir(&home).unwrap();
         Self {
@@ -1927,18 +1932,33 @@ impl AgyHarness {
     }
 
     fn configure(&self, stub: &Path, args: &[&str], profiles: &str) {
-        let args = args
-            .iter()
-            .map(|arg| toml::Value::String(arg.to_string()).to_string())
-            .collect::<Vec<_>>()
-            .join(", ");
+        self.configure_command(&[&stub.display().to_string()], args, profiles);
+    }
+
+    fn configure_command(&self, command: &[&str], args: &[&str], profiles: &str) {
+        let list = |items: &[&str]| {
+            items
+                .iter()
+                .map(|item| toml::Value::String(item.to_string()).to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
         write_config(
             &self.paths,
             &format!(
-                "[tools.agy]\ncommand = [{}]\nargs = [{args}]\n{profiles}",
-                toml_path(stub)
+                "[tools.agy]\ncommand = [{}]\nargs = [{}]\n{profiles}",
+                list(command),
+                list(args)
             ),
         );
+    }
+
+    /// The profile home as AGY reaches it: the real directory, symlinks resolved.
+    fn real_home(&self, profile: &str) -> PathBuf {
+        self.paths
+            .profile_home_dir("agy", profile)
+            .canonicalize()
+            .unwrap()
     }
 
     fn rtr(&self, args: &[&str]) -> std::process::Output {
@@ -1994,13 +2014,14 @@ impl AgyHarness {
     }
 
     /// Resolve an `--app_data_dir` value the way AGY does: joined onto
-    /// `$HOME/.gemini` and cleaned lexically, never through the filesystem.
+    /// `$HOME/.gemini` and cleaned lexically, then compared on disk.
     fn resolve_app_data_dir(&self, argument: &str) -> PathBuf {
         let relative = argument
             .strip_prefix("--app_data_dir=")
             .unwrap_or_else(|| panic!("not an --app_data_dir argument: {argument}"));
         assert!(!Path::new(relative).is_absolute(), "{relative}");
-        lexical(&self.home.join(".gemini").join(relative))
+        let resolved = lexical(&self.home.join(".gemini").join(relative));
+        resolved.canonicalize().unwrap_or(resolved)
     }
 }
 
@@ -2041,7 +2062,7 @@ fn agy_isolated_run_selects_the_profile_home_by_relative_flag_and_file_storage()
         panic!("expected one run: {runs:?}");
     };
     let profile_home = h.paths.profile_home_dir("agy", "work");
-    assert_eq!(h.resolve_app_data_dir(&run.args[0]), profile_home);
+    assert_eq!(h.resolve_app_data_dir(&run.args[0]), h.real_home("work"));
     assert_eq!(
         run.args[1..],
         ["-effort=low", "--sandbox", "-model", "runtime", "-c"]
@@ -2118,13 +2139,7 @@ fn agy_rotation_alternates_profile_homes() {
         .iter()
         .map(|run| h.resolve_app_data_dir(&run.args[0]))
         .collect::<Vec<_>>();
-    assert_eq!(
-        homes,
-        [
-            h.paths.profile_home_dir("agy", "a"),
-            h.paths.profile_home_dir("agy", "b")
-        ]
-    );
+    assert_eq!(homes, [h.real_home("a"), h.real_home("b")]);
 }
 
 #[test]
@@ -2153,14 +2168,112 @@ fn agy_build_without_isolation_markers_is_refused_until_bypassed() {
 fn agy_isolated_run_refuses_a_user_supplied_home_flag() {
     let h = AgyHarness::new();
     let stub = h.stub("agy", true, "");
+    let stub_text = stub.display().to_string();
+
+    h.configure(&stub, &[], "[tools.agy.profiles.work]\n");
+    for invocation in [
+        &["agy", "-p", "work", "--", "--app_data_dir=elsewhere"][..],
+        // `--model` takes the inner `--` as its value, so AGY would still
+        // parse the flag after it.
+        &[
+            "agy",
+            "-p",
+            "work",
+            "--",
+            "--model",
+            "--",
+            "--app_data_dir=x",
+        ],
+    ] {
+        let output = h.rtr(invocation);
+        assert!(!output.status.success(), "{invocation:?}: {output:?}");
+        let stderr = text(&output.stderr);
+        assert!(stderr.contains("--app_data_dir is set by rtr"), "{stderr}");
+    }
+
+    h.configure_command(
+        &[&stub_text, "--app_data_dir=x"],
+        &[],
+        "[tools.agy.profiles.work]\n",
+    );
+    let output = h.rtr(&["agy", "-p", "work"]);
+    assert!(!output.status.success(), "{output:?}");
+    assert!(text(&output.stderr).contains("--app_data_dir is set by rtr"));
+
+    assert!(h.runs().is_empty());
+}
+
+#[test]
+fn agy_home_flag_precedes_configured_command_arguments() {
+    let h = AgyHarness::new();
+    let stub = h.stub("agy", true, "");
+    let stub_text = stub.display().to_string();
+    // A configured `--` or subcommand must not stop AGY from parsing the flag.
+    for tail in ["--", "sub"] {
+        h.configure_command(&[&stub_text, tail], &[], "[tools.agy.profiles.work]\n");
+        let output = h.rtr(&["agy", "-p", "work", "--model", "m"]);
+        assert!(output.status.success(), "{output:?}");
+    }
+    let runs = h.runs();
+    assert_eq!(runs.len(), 2, "{runs:?}");
+    for (run, tail) in runs.iter().zip(["--", "sub"]) {
+        assert_eq!(h.resolve_app_data_dir(&run.args[0]), h.real_home("work"));
+        assert_eq!(run.args[1..], [tail, "--model", "m"]);
+    }
+}
+
+#[test]
+fn agy_commands_that_do_not_resolve_to_a_file_are_refused_before_any_state() {
+    let h = AgyHarness::new();
+    let missing = h.root.join("not-installed").display().to_string();
+    for (command, path) in [(missing.as_str(), None), ("agy", Some(""))] {
+        h.configure_command(&[command], &[], "[tools.agy.profiles.work]\n");
+        let output = h.rtr_with(&["agy", "-p", "work"], |child| match path {
+            // PATH unset: a bare name cannot be resolved to a file to check.
+            Some(_) => child.env_remove("PATH"),
+            None => child,
+        });
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        let stderr = text(&output.stderr);
+        assert!(
+            stderr.contains("does not resolve to an executable file"),
+            "{stderr}"
+        );
+        assert!(stderr.contains("rtr bypass agy work"), "{stderr}");
+        assert!(!h.paths.profile_home_dir("agy", "work").exists());
+        assert!(!h.paths.usage_file().exists());
+    }
+}
+
+#[test]
+fn agy_add_on_a_refused_build_leaves_config_unchanged() {
+    let h = AgyHarness::new();
+    let stub = h.stub("agy", false, "");
+    h.configure(&stub, &[], "");
+    let before = std::fs::read(h.paths.config_file()).unwrap();
+
+    let output = h.rtr(&["add", "agy", "work"]);
+
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(text(&output.stderr).contains("not a build rtr can isolate"));
+    assert_eq!(std::fs::read(h.paths.config_file()).unwrap(), before);
+    assert!(!h.paths.profile_home_dir("agy", "work").exists());
+    assert!(h.runs().is_empty());
+}
+
+#[test]
+fn agy_fix_warns_when_sign_in_left_no_token_in_the_profile() {
+    let h = AgyHarness::new();
+    let stub = h.stub("agy", true, "");
     h.configure(&stub, &[], "[tools.agy.profiles.work]\n");
 
-    let output = h.rtr(&["agy", "-p", "work", "--", "--app_data_dir=elsewhere"]);
+    let output = h.rtr(&["fix", "agy", "work"]);
 
-    assert!(!output.status.success(), "{output:?}");
+    assert!(output.status.success(), "{output:?}");
     let stderr = text(&output.stderr);
-    assert!(stderr.contains("--app_data_dir is set by rtr"), "{stderr}");
-    assert!(h.runs().is_empty());
+    assert!(stderr.contains("left no sign-in at"), "{stderr}");
+    assert!(stderr.contains("antigravity-oauth-token"), "{stderr}");
+    assert_eq!(h.runs().len(), 1);
 }
 
 #[test]
@@ -2223,7 +2336,8 @@ fn agy_rm_deletes_only_the_rtr_home_and_paths_reports_the_flag() {
         .iter()
         .find(|record| record["tool"] == "agy" && record["profile"] == "work")
         .unwrap_or_else(|| panic!("no agy/work record: {json}"));
-    assert_eq!(work["home_env"], "--app_data_dir");
+    assert_eq!(work["home_env"], "");
+    assert_eq!(work["home_flag"], "--app_data_dir");
     assert_eq!(
         work["home"],
         h.paths
@@ -2260,7 +2374,7 @@ fn agy_profile_may_follow_native_flags_and_print_follows_the_delimiter() {
 
     let runs = h.runs();
     assert_eq!(runs.len(), 2, "{runs:?}");
-    let home = h.paths.profile_home_dir("agy", "work");
+    let home = h.real_home("work");
     assert_eq!(h.resolve_app_data_dir(&runs[0].args[0]), home);
     assert_eq!(runs[0].args[1..], ["--model", "m"]);
     assert_eq!(h.resolve_app_data_dir(&runs[1].args[0]), home);

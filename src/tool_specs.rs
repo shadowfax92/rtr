@@ -105,22 +105,12 @@ pub const CODEX: ToolSpec = ToolSpec {
     rebase_external_skill_symlinks: true,
 };
 
-/// The Antigravity CLI. AGY documents no home variable and by default keeps its
-/// Google sign-in in one OS keyring item shared by every launch under the same
-/// OS login. Two switches present in AGY 1.5.22, but not in its help or docs,
-/// isolate a profile without touching `HOME`:
-///
-/// - `--app_data_dir=<path relative to ~/.gemini>` relocates its settings,
-///   conversations, history, and logs (absolute paths are rejected);
-/// - `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true` makes it read, write, and remove
-///   the sign-in token only at `<app data dir>/antigravity-oauth-token`.
-///
-/// `~/.gemini/config` (skills, plugins, MCP servers) stays shared, so there is
-/// no skills refresh. `-c` continues the most recent conversation; `-r` needs
-/// an ID. If a later AGY drops the flag it exits before starting. If it drops
-/// the variable it would silently return to the shared keyring sign-in, so the
-/// markers below (the variable, the log line that reports its effect, and the
-/// flag's own validation message) must all be present in the executable.
+/// The Antigravity CLI. AGY documents no home variable and keeps its Google
+/// sign-in in one OS keyring item shared by every launch. Two undocumented
+/// switches, verified against AGY 1.5.22, isolate a profile without touching
+/// `HOME`: `--app_data_dir` relocates its state and the variable below keeps
+/// the sign-in token in that directory. `~/.gemini/config` stays shared, so
+/// there is no skills refresh. See docs/design.md for the verified contract.
 pub const AGY: ToolSpec = ToolSpec {
     name: "agy",
     resume_args: &["-c"],
@@ -135,6 +125,9 @@ pub const AGY: ToolSpec = ToolSpec {
     rebase_external_skill_symlinks: false,
 };
 
+/// Literals an AGY executable must contain before rtr launches it isolated:
+/// the storage variable, the log line reporting its effect, and the home
+/// flag's own validation message. See `native_guard`.
 pub const AGY_BUILD_MARKERS: &[&str] = &[
     "AGY_CLI_FORCE_FILE_TOKEN_STORAGE",
     "Using file-based token storage because %s is set",
@@ -152,6 +145,23 @@ pub fn get(name: &str) -> Result<&'static ToolSpec> {
 
 pub fn all() -> &'static [ToolSpec] {
     SPECS
+}
+
+/// Split a Go `flag`-package option into its name and whether it carries an
+/// inline `=value`. Go accepts one or two leading dashes for the same flag, so
+/// `-model`, `--model`, and `--model=x` all name `model`. Returns `None` for
+/// positionals, a bare `-`, and the `--` terminator.
+pub fn split_go_flag(argument: &str) -> Option<(&str, bool)> {
+    let body = argument
+        .strip_prefix("--")
+        .or_else(|| argument.strip_prefix('-'))?;
+    if body.is_empty() || body.starts_with('-') {
+        return None;
+    }
+    Some(match body.split_once('=') {
+        Some((name, _)) => (name, true),
+        None => (body, false),
+    })
 }
 
 #[cfg(test)]
@@ -210,7 +220,6 @@ mod tests {
                 build_markers: AGY_BUILD_MARKERS,
             }
         );
-        assert_eq!(AGY_BUILD_MARKERS.len(), 3);
         assert!(agy.default_skills_source.is_empty());
         assert_eq!(
             agy.describe_home(Path::new("/s/homes/agy/work")),
@@ -218,5 +227,18 @@ mod tests {
         );
         let error = get("curl").unwrap_err().to_string();
         assert!(error.contains("supported: claude, codex, agy"), "{error}");
+    }
+
+    #[test]
+    fn go_flags_accept_one_or_two_dashes_and_inline_values() {
+        assert_eq!(split_go_flag("--model"), Some(("model", false)));
+        assert_eq!(split_go_flag("-model=x"), Some(("model", true)));
+        assert_eq!(
+            split_go_flag("--app_data_dir=a=b"),
+            Some(("app_data_dir", true))
+        );
+        for positional in ["prompt", "-", "--", "---x"] {
+            assert_eq!(split_go_flag(positional), None, "{positional}");
+        }
     }
 }

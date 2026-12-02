@@ -465,10 +465,11 @@ where
 /// Keep rtr's profile selector parseable when shell aliases prepend native
 /// tool arguments to an invocation, without weakening the `--` boundary.
 fn normalize_tool_run_args_for_clap(raw: Vec<String>) -> Vec<String> {
-    if !matches!(
-        raw.first().map(String::as_str),
-        Some("claude" | "codex" | "agy")
-    ) {
+    // Every first-class tool is also its own launch subcommand.
+    if raw
+        .first()
+        .is_none_or(|name| crate::tool_specs::get(name).is_err())
+    {
         return raw;
     }
 

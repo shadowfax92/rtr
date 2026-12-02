@@ -43,6 +43,10 @@ rtr add codex personal
 rtr add agy work
 ```
 
+`rtr init` writes `[tools.agy]` only into a new config. In an existing config,
+add `[tools.agy]` with `command = ["agy"]` first (for example with
+`rtr config edit`).
+
 Run an explicit profile:
 
 ```bash
@@ -268,7 +272,7 @@ rtr resume [session-id-or-name] [-t <claude|codex>]
 rtr fork [session-id-or-name] [-t <claude|codex>]
          [-p <name>] [--here] [-d <name>] [-- native args...]
 rtr session <session-id> [-t <claude|codex>] [-p <name>] [-j]
-rtr clear-limit <claude|codex|agy> <name>
+rtr clear-limit <claude|codex> <name>
 rtr ls [-a] [--color <auto|always|never>]
 rtr show <claude|codex|agy> <name>
 rtr status [tool]
@@ -351,15 +355,19 @@ isolated home or run startup synchronization during bypassed launches.
 Claude receives profile-specific `CLAUDE_CONFIG_DIR` and
 `CLAUDE_SECURESTORAGE_CONFIG_DIR`. Codex receives profile-specific
 `CODEX_HOME`. AGY has no home variable, so rtr passes
-`--app_data_dir=<profile home relative to ~/.gemini>` as its first argument and
-sets `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true`; see [AGY profiles](#agy-profiles).
-rtr does not read or copy credentials.
+`--app_data_dir=<profile home relative to ~/.gemini>` directly after the AGY
+executable and sets `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true`; see [AGY profiles](#agy-profiles).
+rtr does not read or copy credentials. Other environment variables pass through
+unchanged, so `GEMINI_API_KEY` or `AGY_ADC_AUTH` in your shell applies to every
+AGY profile.
 
 ## AGY profiles
 
 rtr runs AGY (the Antigravity CLI, `agy`) in per-profile homes like Claude Code
 and Codex. Sign in once per profile with `rtr add agy <name>`, then use
-`rtr agy -p <name>` or plain `rtr agy` to rotate. This relies on two AGY
+`rtr agy -p <name>` or plain `rtr agy` to rotate. An existing config needs
+`[tools.agy]` with `command = ["agy"]` added (for example with `rtr config edit`)
+before `rtr add agy <name>`; only `rtr init` writes it for new configs. This relies on two AGY
 switches that are undocumented: they are absent from `agy --help`, the
 [CLI reference](https://antigravity.google/docs/cli/reference.md), and the
 changelog. rtr verified them on AGY 1.5.22, and an AGY update could change them.
@@ -371,17 +379,22 @@ changelog. rtr verified them on AGY 1.5.22, and an AGY update could change them.
   variable makes AGY keep its Google sign-in token only in
   `<profile home>/antigravity-oauth-token`, never in the OS keyring. `HOME` is
   unchanged, so git, ssh, and gh keep working for the agent.
-- **Build guard.** Before an isolated launch, rtr reads (never runs) the
-  executable named first in `[tools.agy].command` and requires the literals of
-  both switches. A build without them, or a wrapper script, is refused before
-  anything is created, with a pointer to `rtr bypass agy <name>`. rtr also
-  refuses a user-supplied `--app_data_dir`, and warns after `add` or `fix` if no
-  sign-in file appeared.
+- **Build guard.** Before an isolated launch, rtr reads (never runs) the file
+  named first in `[tools.agy].command` and requires three literal strings: the
+  variable name, the log line that reports its effect, and the flag's
+  validation message. Put the real `agy` executable first in `command`; a
+  wrapper script lacks the strings and is refused. A file without them, or one
+  rtr cannot resolve to an executable file, is refused before anything is
+  created or started, with a pointer to `rtr bypass agy <name>`, and `rtr add`
+  then leaves `config.toml` unchanged. rtr starts the exact file it checked.
+  It also refuses a user-supplied `--app_data_dir` anywhere in `command` or the
+  arguments, and warns after `add` or `fix` if no sign-in file appeared.
 - **Not yet verified.** A live Google sign-in in file mode has not been tested
   by rtr; your first `rtr add agy <name>` is that test.
 - **Still shared.** `~/.gemini/config/` (skills, plugins, MCP servers, rules),
-  plugin and MCP-server sign-ins, and a saved Gemini API key are shared by every
-  AGY profile under your macOS login. A bypassed profile and plain `agy` use
+  plugin and MCP-server sign-ins, a saved Gemini API key, and `GEMINI_API_KEY`
+  or `AGY_ADC_AUTH` set in your shell are shared by every AGY profile under
+  your macOS login. A bypassed profile and plain `agy` use
   AGY's default home and its keychain item.
 - **Quota and conversations.** rtr records AGY runs without quota-aware account
   rotation: it never skips an exhausted AGY account, and `rtr ls` shows `-` for
@@ -405,8 +418,8 @@ default home instead.
 
 `rtr paths -j` emits the stable machine contract. Version 1 has a top-level
 `version` and `profiles`; each profile has `tool`, `profile`, `home_env`, `home`,
-`enabled`, `bypass`, and `exists`. For AGY, `home_env` is `--app_data_dir`, the
-flag rtr passes, not a variable. The command only resolves and checks paths:
+`enabled`, `bypass`, and `exists`. AGY records have an empty `home_env` and an
+extra `home_flag` of `"--app_data_dir"`; Claude and Codex records are unchanged. The command only resolves and checks paths:
 it does not create homes, run startup synchronization, or inspect credentials
 or sessions.
 

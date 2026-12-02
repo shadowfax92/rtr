@@ -1,21 +1,12 @@
-//! Refuses isolated launches on native builds RTR has no evidence for.
+//! Refuses isolated launches on native builds rtr has no evidence for.
 //!
-//! AGY is isolated through switches that its help and documentation do not
-//! mention. A build that dropped the credential switch would accept the same
-//! launch, ignore the variable, and silently use the one keyring sign-in shared
-//! by every AGY run under this OS login. Nothing visible would change, and a
-//! token file left by an older build would hide it.
-//!
-//! So before any isolated launch, the executable named by the tool's `command`
-//! must contain every marker its spec lists: the variable name, the log line
-//! that reports its effect, and the home flag's validation message. This is
-//! static evidence only: RTR reads the file and never runs it, so a rejected or
-//! unknown build cannot touch a sign-in. Verdicts are remembered per file
-//! identity, so each build is scanned once.
-//!
-//! The check fails closed. A wrapper script, an unreadable file, or a build
-//! without the markers is rejected with a pointer to `rtr bypass`, which stays
-//! the explicit way to run the native default home.
+//! AGY is isolated through undocumented switches. A build that dropped the
+//! credential switch would accept the launch and silently use the keyring
+//! sign-in shared by every AGY run, so before any isolated launch the exact
+//! file rtr will execute must contain every marker its spec lists. rtr only
+//! reads that file, never runs it to check, and fails closed: anything it
+//! cannot find or read is refused with a pointer to `rtr bypass`. Details are
+//! in docs/design.md.
 
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -41,6 +32,7 @@ struct BuildIdentity {
     markers: Vec<String>,
 }
 
+/// The `verified-builds.json` schema: the last accepted build per tool name.
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct Verified {
     builds: std::collections::BTreeMap<String, BuildIdentity>,
@@ -50,50 +42,66 @@ fn store_path(paths: &Paths) -> PathBuf {
     paths.state_file().with_file_name("verified-builds.json")
 }
 
-/// Confirm the configured executable supports this tool's isolation switches.
+/// Confirm the configured executable supports this tool's isolation switches
+/// and return the canonical file the child must be started from.
 ///
-/// Tools selected through documented variables need no evidence. An executable
-/// that cannot be found is left to the normal spawn error: nothing runs, so
-/// nothing unverified can use a shared sign-in.
+/// Tools selected through documented variables need no evidence and return
+/// `None`, so they keep spawning by name. For other tools the returned path is
+/// what gets executed: resolving here and spawning by name could let the cwd,
+/// `PATH`, or a retargeted symlink start a different file than the one scanned.
 pub(crate) fn verify_isolation_support(
     paths: &Paths,
     spec: &ToolSpec,
     tool: &Tool,
     profile_name: &str,
-) -> Result<()> {
+) -> Result<Option<PathBuf>> {
     let NativeHome::RelativeFlag { build_markers, .. } = spec.native_home else {
-        return Ok(());
+        return Ok(None);
     };
-    let Some(executable) = tool.command.first().and_then(|name| resolve(name)) else {
-        return Ok(());
-    };
-    let Some(identity) = identify(&executable, build_markers) else {
-        return Ok(());
-    };
-    let store = store_path(paths);
-    if remembered(&store, spec.name).is_some_and(|known| known == identity) {
-        return Ok(());
-    }
-    if let Some(missing) = first_missing_marker(&executable, build_markers) {
+    let bypass = crate::profiles::bypass_command(spec.name, profile_name);
+    let program = tool.command.first().map(String::as_str).unwrap_or_default();
+    let Some(executable) = resolve(program) else {
         bail!(
-            "{} at {} is not a build rtr can isolate: it does not contain {missing:?}. rtr will not start {}/{profile_name} isolated, because this build could ignore the profile and use the sign-in shared by every {} launch. To run {}'s default home on purpose: rtr bypass {} {}",
+            "{} command {program:?} does not resolve to an executable file, so rtr cannot check that it isolates {}/{profile_name}. Fix [tools.{}].command, or run {}'s default home on purpose: {bypass}",
+            spec.name,
+            spec.name,
+            spec.name,
+            spec.name,
+        );
+    };
+    let refuse = |problem: String| -> anyhow::Error {
+        anyhow::anyhow!(
+            "{} at {} is not a build rtr can isolate: {problem}. rtr will not start {}/{profile_name} isolated, because this build could ignore the profile and use the sign-in shared by every {} launch. To run {}'s default home on purpose: {bypass}",
             spec.name,
             executable.display(),
             spec.name,
             spec.name,
             spec.name,
-            spec.name,
-            crate::profiles::management_profile_argument(profile_name)
-        );
+        )
+    };
+    let identity = identify(&executable, build_markers)
+        .ok_or_else(|| refuse("its metadata cannot be read".into()))?;
+    let store = store_path(paths);
+    if remembered(&store, spec.name).is_some_and(|known| known == identity) {
+        return Ok(Some(executable));
+    }
+    match scan(&executable, build_markers) {
+        Scan::Unreadable => return Err(refuse("it cannot be read".into())),
+        Scan::Missing(marker) => return Err(refuse(format!("it does not contain {marker:?}"))),
+        Scan::Complete => {}
     }
     // Remembering is an optimization: a failed write only costs another scan.
     let _ = remember(paths, &store, spec.name, identity);
-    Ok(())
+    Ok(Some(executable))
 }
 
-/// Find the file the child process would execute, following symlinks so an
-/// in-place update behind a stable link is still a new identity.
+/// Find the regular, executable file the child will run, following symlinks so
+/// an in-place update behind a stable link is still a new identity. Anything
+/// else (not found, `PATH` unset, a directory, a FIFO) is `None`.
 fn resolve(program: &str) -> Option<PathBuf> {
+    if program.is_empty() {
+        return None;
+    }
     let direct = Path::new(program);
     let found = if direct.components().count() > 1 {
         direct.to_path_buf()
@@ -102,6 +110,9 @@ fn resolve(program: &str) -> Option<PathBuf> {
             .map(|directory| directory.join(program))
             .find(|candidate| is_executable_file(candidate))?
     };
+    if !is_executable_file(&found) {
+        return None;
+    }
     found.canonicalize().ok()
 }
 
@@ -123,24 +134,31 @@ fn identify(executable: &Path, markers: &[&str]) -> Option<BuildIdentity> {
     })
 }
 
-/// Return the first marker the executable lacks, or `None` when all are present.
-/// An unreadable or empty file lacks every marker.
-fn first_missing_marker<'a>(executable: &Path, markers: &[&'a str]) -> Option<&'a str> {
-    let first = markers.first().copied();
+enum Scan<'a> {
+    Complete,
+    Missing(&'a str),
+    Unreadable,
+}
+
+fn scan<'a>(executable: &Path, markers: &[&'a str]) -> Scan<'a> {
     let Ok(file) = std::fs::File::open(executable) else {
-        return first;
+        return Scan::Unreadable;
     };
     // SAFETY: the mapping is read-only and private to this short scan. A
     // concurrent in-place rewrite could change the bytes seen, but it would
     // also change the identity recorded before the scan, so a stale verdict is
     // never matched afterwards.
     let Ok(bytes) = (unsafe { memmap2::Mmap::map(&file) }) else {
-        return first;
+        return Scan::Unreadable;
     };
-    markers
+    match markers
         .iter()
         .copied()
         .find(|marker| memchr::memmem::find(&bytes, marker.as_bytes()).is_none())
+    {
+        Some(marker) => Scan::Missing(marker),
+        None => Scan::Complete,
+    }
 }
 
 fn remembered(store: &Path, tool: &str) -> Option<BuildIdentity> {
@@ -161,8 +179,32 @@ fn remember(paths: &Paths, store: &Path, tool: &str, identity: BuildIdentity) ->
     })
 }
 
+/// Fixtures shared by every unit test that needs an AGY build the guard accepts.
+#[cfg(test)]
+pub(crate) mod test_support {
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
+
+    /// Write an executable script at `path` with `contents`.
+    pub(crate) fn executable(path: &Path, contents: &str) {
+        std::fs::write(path, contents).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    /// Write a stand-in `agy` whose text carries every build marker, so the
+    /// guard accepts it without anything being executed.
+    pub(crate) fn marked_agy_stub(path: &Path) {
+        let markers = crate::tool_specs::AGY_BUILD_MARKERS
+            .iter()
+            .map(|marker| format!("# {marker}\n"))
+            .collect::<String>();
+        executable(path, &format!("#!/bin/sh\n{markers}"));
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use super::test_support::{executable, marked_agy_stub};
     use super::*;
     use crate::tool_specs;
 
@@ -171,11 +213,6 @@ mod tests {
             config_dir: root.join("config"),
             state_dir: root.join("state"),
         }
-    }
-
-    fn executable(path: &Path, contents: &str) {
-        std::fs::write(path, contents).unwrap();
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
 
     fn tool(command: &Path) -> Tool {
@@ -188,8 +225,12 @@ mod tests {
         }
     }
 
-    fn markers() -> String {
-        tool_specs::AGY_BUILD_MARKERS.join("\n")
+    fn verify(paths: &Paths, command: &Path) -> Result<Option<PathBuf>> {
+        verify_isolation_support(paths, &tool_specs::AGY, &tool(command), "work")
+    }
+
+    fn set_mode(path: &Path, mode: u32) {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
     }
 
     #[test]
@@ -197,16 +238,23 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let paths = test_paths(temp.path());
         let agy = temp.path().join("agy");
-        executable(&agy, &format!("#!/bin/sh\n# {}\n", markers()));
+        marked_agy_stub(&agy);
 
-        verify_isolation_support(&paths, &tool_specs::AGY, &tool(&agy), "work").unwrap();
+        let canonical = agy.canonicalize().unwrap();
+        assert_eq!(verify(&paths, &agy).unwrap(), Some(canonical.clone()));
         let store = store_path(&paths);
         let known = remembered(&store, "agy").unwrap();
-        assert_eq!(known.path, agy.canonicalize().unwrap());
+        assert_eq!(known.path, canonical);
         assert_eq!(
             std::fs::metadata(&store).unwrap().permissions().mode() & 0o777,
             0o600
         );
+
+        // A remembered verdict is honoured without reopening the file: an
+        // execute-only build would fail a rescan, yet the check still passes.
+        set_mode(&agy, 0o111);
+        assert_eq!(verify(&paths, &agy).unwrap(), Some(canonical));
+        set_mode(&agy, 0o755);
 
         // A replaced executable is a new identity: the remembered verdict must
         // not carry over to a build that lost one of the switches.
@@ -215,9 +263,7 @@ mod tests {
             &agy,
             "#!/bin/sh\n# AGY_CLI_FORCE_FILE_TOKEN_STORAGE\n# invalid --app_data_dir %q\n",
         );
-        let error = verify_isolation_support(&paths, &tool_specs::AGY, &tool(&agy), "work")
-            .unwrap_err()
-            .to_string();
+        let error = verify(&paths, &agy).unwrap_err().to_string();
         assert!(
             error.contains("Using file-based token storage because %s is set"),
             "{error}"
@@ -227,22 +273,61 @@ mod tests {
     }
 
     #[test]
-    fn wrappers_and_unreadable_builds_fail_closed_while_missing_ones_reach_spawn() {
+    fn executables_without_every_marker_or_unreadable_ones_are_refused() {
         let temp = tempfile::tempdir().unwrap();
         let paths = test_paths(temp.path());
         let wrapper = temp.path().join("wrapper");
         executable(&wrapper, "#!/bin/sh\nexec agy \"$@\"\n");
-        assert!(
-            verify_isolation_support(&paths, &tool_specs::AGY, &tool(&wrapper), "work").is_err()
-        );
+        assert!(verify(&paths, &wrapper).is_err());
         let empty = temp.path().join("empty");
         executable(&empty, "");
-        assert!(verify_isolation_support(&paths, &tool_specs::AGY, &tool(&empty), "work").is_err());
+        assert!(verify(&paths, &empty).is_err());
+
+        // Execute-only with no remembered verdict: the scan cannot read it.
+        let sealed = temp.path().join("sealed");
+        marked_agy_stub(&sealed);
+        set_mode(&sealed, 0o111);
+        let error = verify(&paths, &sealed).unwrap_err().to_string();
+        assert!(error.contains("cannot be read"), "{error}");
         assert!(!store_path(&paths).exists());
 
-        let missing = temp.path().join("not-installed");
-        verify_isolation_support(&paths, &tool_specs::AGY, &tool(&missing), "work").unwrap();
-        // Tools selected through documented variables are never scanned.
-        verify_isolation_support(&paths, &tool_specs::CODEX, &tool(&wrapper), "work").unwrap();
+        // Tools selected through documented variables are never scanned and
+        // keep spawning by name.
+        assert_eq!(
+            verify_isolation_support(&paths, &tool_specs::CODEX, &tool(&wrapper), "work").unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn commands_that_do_not_resolve_to_an_executable_file_are_refused() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = test_paths(temp.path());
+        let not_executable = temp.path().join("plain");
+        std::fs::write(&not_executable, "").unwrap();
+        let fifo = temp.path().join("fifo");
+        let fifo_c = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: mkfifo only reads the NUL-terminated path for this call.
+        assert_eq!(unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o755) }, 0);
+        for command in [
+            temp.path().join("not-installed"),
+            temp.path().to_path_buf(),
+            not_executable,
+            fifo,
+        ] {
+            let error = verify(&paths, &command).unwrap_err().to_string();
+            assert!(
+                error.contains("does not resolve to an executable file"),
+                "{command:?}: {error}"
+            );
+            assert!(error.contains("rtr bypass agy work"), "{error}");
+        }
+        let empty_command = Tool {
+            command: vec![],
+            ..tool(temp.path())
+        };
+        assert!(
+            verify_isolation_support(&paths, &tool_specs::AGY, &empty_command, "work").is_err()
+        );
     }
 }

@@ -86,7 +86,7 @@ impl LaunchSettings {
             if argument == "--" {
                 break;
             }
-            let Some((name, inline)) = crate::runner::agy_option(argument) else {
+            let Some((name, inline)) = crate::tool_specs::split_go_flag(argument) else {
                 index += 1;
                 continue;
             };

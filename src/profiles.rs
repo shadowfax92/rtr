@@ -128,6 +128,12 @@ pub fn set_profile_enabled(
     })
 }
 
+/// The command that runs a profile with the native default home, quoted for
+/// pasting. Isolation refusals point here as the explicit escape hatch.
+pub(crate) fn bypass_command(tool: &str, profile: &str) -> String {
+    format!("rtr bypass {tool} {}", management_profile_argument(profile))
+}
+
 /// Positionals are shortest unless a leading dash would be parsed as an option.
 pub(crate) fn management_profile_argument(profile: &str) -> String {
     let quoted = crate::runner::shell_quote(profile);

@@ -16,7 +16,7 @@
 | `picker` | Terminal input/layout, parallel term matching, preview excerpts, and launch descriptions |
 | `session_index` | Private persistent metadata/dialogue projections, append checkpoints, and concurrent cache publication |
 | `tool_specs` | Per-tool native contract: `NativeHome` (environment variables, or AGY's relative `--app_data_dir` flag plus fixed variables and build markers), resume arguments, and skills policy |
-| `native_guard` | Static check that the configured AGY executable contains its isolation switches, remembered per file identity in `verified-builds.json` |
+| `native_guard` | Resolves AGY's `command[0]` to one executable file, checks it statically for the isolation strings, remembers the verdict per file identity in `verified-builds.json`, and returns that file for the spawn |
 | `selection` | Exact percentage allocation, enabled-profile validation, and equal/weighted rotation |
 | `state` | Locked, atomic rotation cursor and weighted score persistence |
 | `weights` | Percentage CLI transactions and shared allocation presentation |
@@ -37,12 +37,14 @@ CLI
      ├─ tool_specs::get
      ├─ quota::choose (tentative selection + destination tail preflight)
      ├─ prepare_native_profile_launch (skipped when bypassed)
-     │   ├─ native_guard::verify_isolation_support (AGY only; reads, never runs)
+     │   ├─ native_guard (AGY only; reads, never runs)
+     │   │   └─ returns the verified executable file
      │   ├─ Paths::ensure_profile_home_dir
      │   ├─ sync_profile_startup (copy / skills)
-     │   └─ NativeLaunch { env, arg_prefix }
-     ├─ reject_reserved_home_flag (AGY: no user --app_data_dir)
-     ├─ argv = command + arg_prefix + merged args
+     │   └─ NativeLaunch { env, home flag, verified executable }
+     ├─ reserved-flag check (AGY: no --app_data_dir in command[1..] or args)
+     ├─ argv = command[0] + home flag + command[1..] + merged args
+     │        (AGY spawns the verified file; argv[0] stays the configured name)
      ├─ tokio::process::Command::spawn + signal-aware wait
      └─ usage::append_event
 ```
@@ -191,7 +193,7 @@ inside `command`. The runner also adds the tool-specific identity variables:
 |---|---|
 | Claude | `CLAUDE_CONFIG_DIR`, `CLAUDE_SECURESTORAGE_CONFIG_DIR` |
 | Codex | `CODEX_HOME` |
-| AGY | Leading `--app_data_dir=<home relative to ~/.gemini>` argument, plus `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true` |
+| AGY | `--app_data_dir=<home relative to ~/.gemini>` directly after `command[0]`, plus `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true` |
 
 The child inherits stdio and its numeric exit status. rtr forwards SIGINT,
 SIGTERM, SIGHUP, and SIGQUIT received while waiting. On Unix, signal exits use
@@ -213,11 +215,18 @@ Codex keeps `HOME` and the working directory. Its canonical
 distinct legacy or configured root into the selected home while excluding
 source `.system` and preserving Codex's generated `.system` cache.
 
-AGY also keeps `HOME`. Its home flag is computed lexically, because AGY joins
-the value onto `$HOME/.gemini` and cleans it before touching the filesystem. The
-flag is placed before configured and runtime arguments; since AGY's parser lets
-the last copy win, the runner refuses any other `--app_data_dir` on an isolated
-launch. AGY receives no skills refresh. Bypassed launches pass no prefix and
+AGY also keeps `HOME`. The runner resolves symlinks in the profile home, then
+expresses it relative to `$HOME/.gemini`, which AGY joins the value onto; a home
+equal to `~/.gemini` itself is refused. The flag goes directly after
+`command[0]`, ahead of `command[1..]`, configured args, and runtime args, so no
+`command` entry can end AGY's flag parsing before it. Because AGY's parser lets
+the last copy win, the runner refuses `--app_data_dir` in either dash form
+anywhere in `command[1..]` or the arguments, including after `--`. The child is
+spawned from the exact file `native_guard` verified, with `argv[0]` kept as the
+configured name, so `PATH`, the working directory, or a retargeted symlink
+cannot swap the executable after the check. Other environment variables pass
+through, so a shell `GEMINI_API_KEY` or `AGY_ADC_AUTH` reaches every AGY
+profile. AGY receives no skills refresh. Bypassed launches pass no flag and
 remove the force variable, so AGY uses its default home and keychain sign-in.
 
 ## Filesystem Contract
@@ -247,12 +256,15 @@ Recursive removal rejects symlinked path components instead of following them.
 ## Failure Boundaries
 
 - Config and profile validation happen before filesystem or process changes.
-- The AGY build guard runs before the profile home is created. A build without
-  the isolation switches, an unreadable file, or a wrapper script fails closed
-  with a pointer to `rtr bypass`; a missing executable falls through to the
-  normal spawn error. A failed write to `verified-builds.json` only costs a
-  rescan.
-- A user-supplied `--app_data_dir` on an isolated AGY launch fails before spawn.
+- The AGY build guard runs before the profile home is created. It fails closed
+  with a pointer to `rtr bypass` when `command[0]` cannot be resolved to an
+  executable regular file (not found, `PATH` unset, a directory, a FIFO) or
+  when the file lacks the three isolation strings, which covers wrapper
+  scripts and unreadable files. A refused `rtr add` leaves `config.toml`
+  unchanged. A failed write to `verified-builds.json` only costs a rescan.
+- `--app_data_dir` in `command[1..]` or the arguments of an isolated AGY launch,
+  including after `--`, fails before spawn, as does a profile home that is
+  `~/.gemini` itself.
 - A missing `antigravity-oauth-token` after an AGY `add` or `fix` sign-in run is
   a warning, not an error, because API-key sign-ins never write it.
 - Profile removal updates config before deleting the home, so a deletion error
@@ -286,9 +298,11 @@ absence of extra run artifacts.
 AGY tests never run the real `agy`. `native_guard` unit tests use small
 executables that do or do not contain the markers. Smoke tests launch a stub
 `agy` shell script with temporary `RTR_CONFIG_DIR`, `RTR_STATE_DIR`, and `HOME`
-and assert the leading relative `--app_data_dir`, the force variable, an
-unchanged `HOME`, bypass behavior, rotation between homes, exact-home removal,
-and the missing sign-in warning.
+and assert the relative `--app_data_dir` directly after `command[0]`, the force
+variable, an unchanged `HOME`, bypass behavior, rotation between homes,
+exact-home removal, `fix`, the missing sign-in warning, a remembered verdict
+honoured without a rescan, `--app_data_dir` refusal in `command[1..]`, and
+refusal when the executable cannot be resolved.
 
 
 ## Quota failover
