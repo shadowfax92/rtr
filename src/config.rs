@@ -85,8 +85,9 @@ impl Config {
     pub fn parse(text: &str) -> Result<Self> {
         let config: Self = toml::from_str(text).context("parsing config.toml")?;
         for (name, tool) in &config.tools {
-            crate::tool_specs::get(name)
+            let spec = crate::tool_specs::get(name)
                 .with_context(|| format!("invalid tool entry 'tools.{name}'"))?;
+            validate_native_home_policy(spec, tool)?;
             if tool.skills_source.is_some() && tool.copy.is_some() {
                 bail!(
                     "tool '{name}' cannot set both 'skills_source' and 'copy'; use 'copy' for all startup mappings"
@@ -133,6 +134,21 @@ impl Config {
     }
 }
 
+/// Reject a skills source for a tool that has no skills directory in its home.
+///
+/// AGY keeps `HOME` and finds shared skills itself, so a `skills_source` would
+/// look active while the CLI never reads the copy. `copy` stays available for
+/// files the profile home does own, such as `settings.json`.
+fn validate_native_home_policy(spec: &crate::tool_specs::ToolSpec, tool: &Tool) -> Result<()> {
+    if spec.default_skills_source.is_empty() && tool.skills_source.is_some() {
+        bail!(
+            "tool '{}' cannot set 'skills_source': it discovers shared skills itself; use 'copy' for files that belong in each profile home",
+            spec.name
+        );
+    }
+    Ok(())
+}
+
 pub const STARTER_CONFIG: &str = r#"# rtr configuration
 
 [tools.claude]
@@ -140,6 +156,9 @@ command = ["claude"]
 
 [tools.codex]
 command = ["codex"]
+
+[tools.agy]
+command = ["agy"]
 "#;
 
 fn write_config_file(path: &Path, contents: &str) -> Result<()> {
@@ -447,6 +466,33 @@ mod tests {
         let codex = cfg.tool("codex").unwrap();
         assert_eq!(codex.command, vec!["codex"]);
         assert!(codex.profiles.is_empty());
+
+        let agy = cfg.tool("agy").unwrap();
+        assert_eq!(agy.command, vec!["agy"]);
+        assert!(agy.profiles.is_empty());
+    }
+
+    #[test]
+    fn agy_accepts_profile_policy_and_copy_but_not_a_skills_source() {
+        let cfg = Config::parse(
+            "[tools.agy]\ncommand = [\"agy\"]\nargs = [\"--model\", \"m\"]\ncopy = [{ source = \"s.json\", destination = \"settings.json\" }]\n[tools.agy.profiles.main]\nshare_percent = 40\nbypass = true\n",
+        )
+        .unwrap();
+        let agy = cfg.tool("agy").unwrap();
+        assert_eq!(agy.args, vec!["--model", "m"]);
+        assert_eq!(agy.copy.as_ref().unwrap().len(), 1);
+        assert!(agy.profiles["main"].bypass);
+
+        let error = format!(
+            "{:#}",
+            Config::parse("[tools.agy]\ncommand = [\"agy\"]\nskills_source = \"/s\"\n")
+                .unwrap_err()
+        );
+        assert!(
+            error.contains("tool 'agy' cannot set 'skills_source'"),
+            "{error}"
+        );
+        assert!(error.contains("use 'copy'"), "{error}");
     }
 
     #[test]

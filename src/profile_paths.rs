@@ -16,7 +16,14 @@ pub const PROFILE_PATHS_VERSION: u32 = 1;
 pub struct ProfilePathRecord {
     pub tool: String,
     pub profile: String,
+    /// The variable that names this home; empty when the tool takes a flag.
     pub home_env: String,
+    /// The flag that names this home, for tools without a home variable. Its
+    /// value is relative to a directory under `$HOME` (`~/.gemini` for AGY),
+    /// so integrations should use `home` for the location. Omitted for
+    /// variable-selected tools to keep their v1 records unchanged.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub home_flag: Option<String>,
     pub home: String,
     pub enabled: bool,
     pub bypass: bool,
@@ -60,7 +67,14 @@ pub fn discover(paths: &Paths) -> Result<ProfilePaths> {
             profiles.push(ProfilePathRecord {
                 tool: spec.name.to_string(),
                 profile: profile_name.clone(),
-                home_env: spec.native_home_env.to_string(),
+                home_env: match spec.native_home {
+                    tool_specs::NativeHome::Env { home, .. } => home.to_string(),
+                    tool_specs::NativeHome::RelativeFlag { .. } => String::new(),
+                },
+                home_flag: match spec.native_home {
+                    tool_specs::NativeHome::Env { .. } => None,
+                    tool_specs::NativeHome::RelativeFlag { flag, .. } => Some(flag.to_string()),
+                },
                 home,
                 enabled: profile.enabled,
                 bypass: profile.bypass,
@@ -94,7 +108,13 @@ pub fn render_human(inventory: &ProfilePaths, style: Style) -> String {
                 output,
                 "\n{} {}",
                 style.paint(&record.tool, Tone::Accent),
-                style.paint(&format!("· {}", record.home_env), Tone::Muted)
+                style.paint(
+                    &format!(
+                        "· {}",
+                        record.home_flag.as_deref().unwrap_or(&record.home_env)
+                    ),
+                    Tone::Muted
+                )
             );
             previous_tool = &record.tool;
         }
@@ -223,6 +243,37 @@ command = ["claude"]
         assert!(!disabled.enabled);
         assert!(!disabled.bypass);
         assert!(!disabled.exists);
+    }
+
+    #[test]
+    fn agy_records_name_the_home_flag_and_an_rtr_owned_home() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = test_paths(temp.path());
+        write_config(
+            &paths,
+            "[tools.agy]\ncommand = [\"agy\"]\n[tools.agy.profiles.work]\n",
+        );
+
+        let inventory = discover(&paths).unwrap();
+        let [record] = inventory.profiles.as_slice() else {
+            panic!("expected one record: {:?}", inventory.profiles);
+        };
+        assert_eq!(
+            (record.tool.as_str(), record.profile.as_str()),
+            ("agy", "work")
+        );
+        assert_eq!(record.home_env, "");
+        assert_eq!(record.home_flag.as_deref(), Some("--app_data_dir"));
+        let json: serde_json::Value =
+            serde_json::from_str(&render_json(&inventory).unwrap()).unwrap();
+        assert_eq!(json["profiles"][0]["home_env"], "");
+        assert_eq!(json["profiles"][0]["home_flag"], "--app_data_dir");
+        assert!(render_human(&inventory, Style::default()).contains("agy · --app_data_dir"));
+        assert_eq!(
+            Path::new(&record.home),
+            paths.state_dir.join("homes/agy/work")
+        );
+        assert!(!record.exists);
     }
 
     #[test]

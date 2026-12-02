@@ -1861,3 +1861,615 @@ fn claude_queued_slash_input_is_searchable_with_a_clean_title_and_preview() {
         "/deploy stage --check"
     );
 }
+
+// AGY smoke tests. Every run goes through the real binary with temp
+// RTR_CONFIG_DIR, RTR_STATE_DIR, and HOME, and `command` names a shell stub
+// instead of `agy`. Test builds of rtr enable the `fixture-builds` feature, so
+// a stub is accepted as a verified build only when RTR_FIXTURE_BUILD_SHA256
+// names its exact SHA-256. No real AGY build is ever read or run.
+
+/// Temp roots for one AGY scenario plus the file each stub run appends to.
+struct AgyHarness {
+    _temp: tempfile::TempDir,
+    root: PathBuf,
+    paths: Paths,
+    home: PathBuf,
+    record: PathBuf,
+    /// Digest passed as RTR_FIXTURE_BUILD_SHA256; `None` removes the variable.
+    accepted: std::cell::RefCell<Option<String>>,
+}
+
+/// What one stub invocation observed.
+#[derive(Debug)]
+struct AgyRun {
+    home: String,
+    force: String,
+    args: Vec<String>,
+}
+
+impl AgyHarness {
+    fn new() -> Self {
+        let temp = tempfile::tempdir().unwrap();
+        // Canonical root: a stub resolves `$HOME/.gemini/<value>` with the
+        // shell, which follows `..` physically, while AGY cleans it lexically.
+        // The two agree only when HOME has no symlinked component (macOS temp
+        // dirs sit behind `/var -> /private/var`). The symlinked case is
+        // covered by runner's `relative_native_home` unit test.
+        let root = temp.path().canonicalize().unwrap();
+        let home = root.join("home");
+        std::fs::create_dir(&home).unwrap();
+        Self {
+            paths: test_paths(&root),
+            record: root.join("agy-runs.txt"),
+            accepted: Default::default(),
+            home,
+            root,
+            _temp: temp,
+        }
+    }
+
+    /// Write an executable `agy` stand-in that records HOME, the storage
+    /// switch, and every argument, then runs `extra` shell text. With
+    /// `accept`, later rtr invocations name its digest as a verified build.
+    fn stub(&self, name: &str, accept: bool, extra: &str) -> PathBuf {
+        self.stub_with_header(name, accept, "", extra)
+    }
+
+    fn stub_with_header(&self, name: &str, accept: bool, header: &str, extra: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let record = self.record.display();
+        let script = format!(
+            "#!/bin/sh\n{header}\
+             {{ printf 'HOME=%s\\n' \"$HOME\"; \
+             printf 'FORCE=%s\\n' \"${{AGY_CLI_FORCE_FILE_TOKEN_STORAGE-unset}}\"; \
+             for arg in \"$@\"; do printf 'ARG=%s\\n' \"$arg\"; done; \
+             printf 'END\\n'; }} >> '{record}'\n{extra}\n"
+        );
+        let path = self.root.join(name);
+        std::fs::write(&path, script).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        if accept {
+            self.accept_digest(&sha256_file(&path));
+        }
+        path
+    }
+
+    fn accept_digest(&self, digest: &str) {
+        *self.accepted.borrow_mut() = Some(digest.to_string());
+    }
+
+    fn configure(&self, stub: &Path, args: &[&str], profiles: &str) {
+        self.configure_command(&[&stub.display().to_string()], args, profiles);
+    }
+
+    fn configure_command(&self, command: &[&str], args: &[&str], profiles: &str) {
+        let list = |items: &[&str]| {
+            items
+                .iter()
+                .map(|item| toml::Value::String(item.to_string()).to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        write_config(
+            &self.paths,
+            &format!(
+                "[tools.agy]\ncommand = [{}]\nargs = [{}]\n{profiles}",
+                list(command),
+                list(args)
+            ),
+        );
+    }
+
+    /// The profile home as AGY reaches it: the real directory, symlinks resolved.
+    fn real_home(&self, profile: &str) -> PathBuf {
+        self.paths
+            .profile_home_dir("agy", profile)
+            .canonicalize()
+            .unwrap()
+    }
+
+    fn rtr(&self, args: &[&str]) -> std::process::Output {
+        self.rtr_with(args, |command| command)
+    }
+
+    fn rtr_with(
+        &self,
+        args: &[&str],
+        adjust: impl FnOnce(&mut std::process::Command) -> &mut std::process::Command,
+    ) -> std::process::Output {
+        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_rtr"));
+        command
+            .args(args)
+            .env("HOME", &self.home)
+            .env("RTR_CONFIG_DIR", &self.paths.config_dir)
+            .env("RTR_STATE_DIR", &self.paths.state_dir)
+            .env("NO_COLOR", "1")
+            .env_remove("AGY_CLI_FORCE_FILE_TOKEN_STORAGE")
+            .env_remove("RTR_FIXTURE_BUILD_SHA256")
+            .stdin(std::process::Stdio::null());
+        if let Some(digest) = self.accepted.borrow().as_deref() {
+            command.env("RTR_FIXTURE_BUILD_SHA256", digest);
+        }
+        adjust(&mut command).output().unwrap()
+    }
+
+    fn runs(&self) -> Vec<AgyRun> {
+        let Ok(text) = std::fs::read_to_string(&self.record) else {
+            return Vec::new();
+        };
+        let mut runs = Vec::new();
+        let mut current = AgyRun {
+            home: String::new(),
+            force: String::new(),
+            args: Vec::new(),
+        };
+        for line in text.lines() {
+            if let Some(value) = line.strip_prefix("HOME=") {
+                current.home = value.to_string();
+            } else if let Some(value) = line.strip_prefix("FORCE=") {
+                current.force = value.to_string();
+            } else if let Some(value) = line.strip_prefix("ARG=") {
+                current.args.push(value.to_string());
+            } else if line == "END" {
+                runs.push(std::mem::replace(
+                    &mut current,
+                    AgyRun {
+                        home: String::new(),
+                        force: String::new(),
+                        args: Vec::new(),
+                    },
+                ));
+            }
+        }
+        runs
+    }
+
+    /// Resolve an `--app_data_dir` value the way AGY does: joined onto
+    /// `$HOME/.gemini` and cleaned lexically, then compared on disk.
+    fn resolve_app_data_dir(&self, argument: &str) -> PathBuf {
+        let relative = argument
+            .strip_prefix("--app_data_dir=")
+            .unwrap_or_else(|| panic!("not an --app_data_dir argument: {argument}"));
+        assert!(!Path::new(relative).is_absolute(), "{relative}");
+        let resolved = lexical(&self.home.join(".gemini").join(relative));
+        resolved.canonicalize().unwrap_or(resolved)
+    }
+}
+
+fn sha256_file(path: &Path) -> String {
+    use sha2::Digest;
+    sha2::Sha256::digest(std::fs::read(path).unwrap())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+fn lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+fn text(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+#[test]
+fn agy_isolated_run_selects_the_profile_home_by_relative_flag_and_file_storage() {
+    use std::os::unix::fs::PermissionsExt;
+    let h = AgyHarness::new();
+    let stub = h.stub("agy", true, "");
+    h.configure(
+        &stub,
+        &["--model", "configured", "-effort=low", "--sandbox"],
+        "[tools.agy.profiles.work]\n",
+    );
+
+    let output = h.rtr(&["agy", "-p", "work", "-model", "runtime", "-c"]);
+
+    assert!(output.status.success(), "{output:?}");
+    let runs = h.runs();
+    let [run] = runs.as_slice() else {
+        panic!("expected one run: {runs:?}");
+    };
+    let profile_home = h.paths.profile_home_dir("agy", "work");
+    assert_eq!(h.resolve_app_data_dir(&run.args[0]), h.real_home("work"));
+    assert_eq!(
+        run.args[1..],
+        ["-effort=low", "--sandbox", "-model", "runtime", "-c"]
+    );
+    assert_eq!(run.force, "true");
+    assert_eq!(run.home, h.home.display().to_string());
+
+    let stderr = text(&output.stderr);
+    assert!(
+        stderr.contains("rtr: starting agy in profile 'work' · model runtime · effort low"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("rtr: agy ran in profile 'work' — resume: rtr agy -p work -c"),
+        "{stderr}"
+    );
+    let events = usage::read_events(&h.paths.usage_file()).unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].tool, "agy");
+    assert_eq!(events[0].profile, "work");
+    assert_eq!(
+        std::fs::metadata(&profile_home)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o700
+    );
+    assert!(!h.home.join(".gemini").exists());
+}
+
+#[test]
+fn agy_bypassed_run_passes_no_home_flag_and_drops_the_storage_switch() {
+    let h = AgyHarness::new();
+    let stub = h.stub("agy", true, "");
+    h.configure(&stub, &[], "[tools.agy.profiles.work]\nbypass = true\n");
+
+    let output = h.rtr_with(&["agy", "-p", "work", "--model", "m"], |command| {
+        command.env("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "true")
+    });
+
+    assert!(output.status.success(), "{output:?}");
+    let runs = h.runs();
+    assert_eq!(runs.len(), 1, "{runs:?}");
+    assert_eq!(runs[0].args, ["--model", "m"]);
+    assert_eq!(runs[0].force, "unset");
+    assert!(!h.paths.profile_home_dir("agy", "work").exists());
+    let stderr = text(&output.stderr);
+    assert!(
+        stderr.contains(
+            "rtr: bypass agy/work — launching agy with its default home (no --app_data_dir; undo: rtr unbypass agy work)"
+        ),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn agy_rotation_alternates_profile_homes() {
+    let h = AgyHarness::new();
+    let stub = h.stub("agy", true, "");
+    h.configure(
+        &stub,
+        &[],
+        "[tools.agy.profiles.a]\n[tools.agy.profiles.b]\n",
+    );
+
+    for _ in 0..2 {
+        let output = h.rtr(&["agy"]);
+        assert!(output.status.success(), "{output:?}");
+    }
+
+    let homes = h
+        .runs()
+        .iter()
+        .map(|run| h.resolve_app_data_dir(&run.args[0]))
+        .collect::<Vec<_>>();
+    assert_eq!(homes, [h.real_home("a"), h.real_home("b")]);
+}
+
+/// Assert that rtr refused to start `agy/work` isolated and left no trace.
+fn assert_unverified_build_refused(h: &AgyHarness, output: &std::process::Output) {
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let stderr = text(&output.stderr);
+    assert!(stderr.contains("is not a verified build"), "{stderr}");
+    assert!(
+        stderr.contains("supported: AGY 1.5.22 (macOS arm64)"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("rtr bypass agy work"), "{stderr}");
+    assert!(h.runs().is_empty());
+    assert!(!h.paths.profile_home_dir("agy", "work").exists());
+    assert!(!h.paths.usage_file().exists());
+}
+
+#[test]
+fn agy_build_carrying_the_old_marker_strings_is_still_refused() {
+    // Negative control: the strings a former guard looked for prove nothing.
+    let markers = "# AGY_CLI_FORCE_FILE_TOKEN_STORAGE\n\
+                   # Using file-based token storage because %s is set\n\
+                   # invalid --app_data_dir %q\n";
+    let h = AgyHarness::new();
+    let stub = h.stub_with_header("agy", false, markers, "");
+    h.configure(&stub, &[], "[tools.agy.profiles.work]\n");
+
+    assert_unverified_build_refused(&h, &h.rtr(&["agy", "-p", "work"]));
+
+    // The fixture hook naming some other digest does not approve it either.
+    h.accept_digest(&"0".repeat(64));
+    assert_unverified_build_refused(&h, &h.rtr(&["agy", "-p", "work"]));
+}
+
+#[test]
+fn agy_unverified_build_is_refused_until_bypassed() {
+    let h = AgyHarness::new();
+    let stub = h.stub("agy", false, "");
+    h.configure(&stub, &[], "[tools.agy.profiles.work]\n");
+
+    assert_unverified_build_refused(&h, &h.rtr(&["agy", "-p", "work"]));
+
+    assert!(h.rtr(&["bypass", "agy", "work"]).status.success());
+    let output = h.rtr(&["agy", "-p", "work"]);
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(h.runs().len(), 1);
+    assert!(h.runs()[0].args.is_empty());
+}
+
+#[test]
+fn agy_build_changed_after_acceptance_is_refused_on_the_next_launch() {
+    let h = AgyHarness::new();
+    let stub = h.stub("agy", true, "");
+    h.configure(&stub, &[], "[tools.agy.profiles.work]\n");
+    let output = h.rtr(&["agy", "-p", "work"]);
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(h.runs().len(), 1);
+
+    // Same path, new content: there is no remembered verdict to reuse.
+    let mut bytes = std::fs::read(&stub).unwrap();
+    bytes.extend_from_slice(b"# updated\n");
+    std::fs::write(&stub, bytes).unwrap();
+    let output = h.rtr(&["agy", "-p", "work"]);
+
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let stderr = text(&output.stderr);
+    assert!(stderr.contains("is not a verified build"), "{stderr}");
+    assert!(
+        stderr.contains(&format!("(sha256 {})", &sha256_file(&stub)[..12])),
+        "{stderr}"
+    );
+    assert_eq!(h.runs().len(), 1);
+}
+
+#[test]
+fn agy_isolated_run_refuses_a_user_supplied_home_flag() {
+    let h = AgyHarness::new();
+    let stub = h.stub("agy", true, "");
+    let stub_text = stub.display().to_string();
+
+    h.configure(&stub, &[], "[tools.agy.profiles.work]\n");
+    for invocation in [
+        &["agy", "-p", "work", "--", "--app_data_dir=elsewhere"][..],
+        // `--model` takes the inner `--` as its value, so AGY would still
+        // parse the flag after it.
+        &[
+            "agy",
+            "-p",
+            "work",
+            "--",
+            "--model",
+            "--",
+            "--app_data_dir=x",
+        ],
+    ] {
+        let output = h.rtr(invocation);
+        assert!(!output.status.success(), "{invocation:?}: {output:?}");
+        let stderr = text(&output.stderr);
+        assert!(stderr.contains("--app_data_dir is set by rtr"), "{stderr}");
+    }
+
+    h.configure_command(
+        &[&stub_text, "--app_data_dir=x"],
+        &[],
+        "[tools.agy.profiles.work]\n",
+    );
+    let output = h.rtr(&["agy", "-p", "work"]);
+    assert!(!output.status.success(), "{output:?}");
+    assert!(text(&output.stderr).contains("--app_data_dir is set by rtr"));
+
+    assert!(h.runs().is_empty());
+}
+
+#[test]
+fn agy_home_flag_precedes_configured_command_arguments() {
+    let h = AgyHarness::new();
+    let stub = h.stub("agy", true, "");
+    let stub_text = stub.display().to_string();
+    // A configured `--` or subcommand must not stop AGY from parsing the flag.
+    for tail in ["--", "sub"] {
+        h.configure_command(&[&stub_text, tail], &[], "[tools.agy.profiles.work]\n");
+        let output = h.rtr(&["agy", "-p", "work", "--model", "m"]);
+        assert!(output.status.success(), "{output:?}");
+    }
+    let runs = h.runs();
+    assert_eq!(runs.len(), 2, "{runs:?}");
+    for (run, tail) in runs.iter().zip(["--", "sub"]) {
+        assert_eq!(h.resolve_app_data_dir(&run.args[0]), h.real_home("work"));
+        assert_eq!(run.args[1..], [tail, "--model", "m"]);
+    }
+}
+
+#[test]
+fn agy_commands_that_do_not_resolve_to_a_file_are_refused_before_any_state() {
+    let h = AgyHarness::new();
+    let missing = h.root.join("not-installed").display().to_string();
+    for (command, path) in [(missing.as_str(), None), ("agy", Some(""))] {
+        h.configure_command(&[command], &[], "[tools.agy.profiles.work]\n");
+        let output = h.rtr_with(&["agy", "-p", "work"], |child| match path {
+            // PATH unset: a bare name cannot be resolved to a file to check.
+            Some(_) => child.env_remove("PATH"),
+            None => child,
+        });
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        let stderr = text(&output.stderr);
+        assert!(
+            stderr.contains("does not resolve to an executable file"),
+            "{stderr}"
+        );
+        assert!(stderr.contains("rtr bypass agy work"), "{stderr}");
+        assert!(!h.paths.profile_home_dir("agy", "work").exists());
+        assert!(!h.paths.usage_file().exists());
+    }
+}
+
+#[test]
+fn agy_add_on_a_refused_build_leaves_config_unchanged() {
+    let h = AgyHarness::new();
+    let stub = h.stub("agy", false, "");
+    h.configure(&stub, &[], "");
+    let before = std::fs::read(h.paths.config_file()).unwrap();
+
+    let output = h.rtr(&["add", "agy", "work"]);
+
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(text(&output.stderr).contains("is not a verified build"));
+    assert_eq!(std::fs::read(h.paths.config_file()).unwrap(), before);
+    assert!(!h.paths.profile_home_dir("agy", "work").exists());
+    assert!(h.runs().is_empty());
+}
+
+#[test]
+fn agy_fix_warns_when_sign_in_left_no_token_in_the_profile() {
+    let h = AgyHarness::new();
+    let stub = h.stub("agy", true, "");
+    h.configure(&stub, &[], "[tools.agy.profiles.work]\n");
+
+    let output = h.rtr(&["fix", "agy", "work"]);
+
+    assert!(output.status.success(), "{output:?}");
+    let stderr = text(&output.stderr);
+    assert!(stderr.contains("left no sign-in at"), "{stderr}");
+    assert!(stderr.contains("antigravity-oauth-token"), "{stderr}");
+    assert_eq!(h.runs().len(), 1);
+}
+
+#[test]
+fn agy_add_warns_only_when_sign_in_left_no_token_in_the_profile() {
+    const WARNING: &str = "left no sign-in at";
+
+    let h = AgyHarness::new();
+    let silent = h.stub("agy", true, "");
+    h.configure(&silent, &[], "");
+    let output = h.rtr(&["add", "agy", "work"]);
+    assert!(output.status.success(), "{output:?}");
+    let stderr = text(&output.stderr);
+    assert!(stderr.contains(WARNING), "{stderr}");
+    assert!(stderr.contains("antigravity-oauth-token"), "{stderr}");
+
+    // This stub resolves the relative value through the filesystem, which
+    // needs `$HOME/.gemini` to exist; AGY itself cleans the path lexically.
+    let h = AgyHarness::new();
+    std::fs::create_dir(h.home.join(".gemini")).unwrap();
+    let signing_in = h.stub(
+        "agy",
+        true,
+        "case \"$1\" in --app_data_dir=*) : > \"$HOME/.gemini/${1#--app_data_dir=}/antigravity-oauth-token\";; esac",
+    );
+    h.configure(&signing_in, &[], "");
+    let output = h.rtr(&["add", "agy", "work"]);
+    assert!(output.status.success(), "{output:?}");
+    let stderr = text(&output.stderr);
+    assert!(!stderr.contains(WARNING), "{stderr}");
+    assert!(h
+        .paths
+        .profile_home_dir("agy", "work")
+        .join("antigravity-oauth-token")
+        .is_file());
+}
+
+#[test]
+fn agy_rm_deletes_only_the_rtr_home_and_paths_reports_the_flag() {
+    let h = AgyHarness::new();
+    let stub = h.stub("agy", true, "");
+    h.configure(
+        &stub,
+        &[],
+        "[tools.agy.profiles.work]\n[tools.agy.profiles.other]\n",
+    );
+    let gemini = h.home.join(".gemini/antigravity-cli");
+    std::fs::create_dir_all(&gemini).unwrap();
+    std::fs::write(gemini.join("settings.json"), "{}").unwrap();
+    for profile in ["work", "other"] {
+        let home = h.paths.ensure_profile_home_dir("agy", profile).unwrap();
+        std::fs::write(home.join("antigravity-oauth-token"), profile).unwrap();
+    }
+
+    let output = h.rtr(&["paths", "-j"]);
+    assert!(output.status.success(), "{output:?}");
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let work = json["profiles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|record| record["tool"] == "agy" && record["profile"] == "work")
+        .unwrap_or_else(|| panic!("no agy/work record: {json}"));
+    assert_eq!(work["home_env"], "");
+    assert_eq!(work["home_flag"], "--app_data_dir");
+    assert_eq!(
+        work["home"],
+        h.paths
+            .profile_home_dir("agy", "work")
+            .display()
+            .to_string()
+    );
+
+    let output = h.rtr(&["rm", "agy", "work", "--yes"]);
+    assert!(output.status.success(), "{output:?}");
+    assert!(!h.paths.profile_home_dir("agy", "work").exists());
+    assert!(h
+        .paths
+        .profile_home_dir("agy", "other")
+        .join("antigravity-oauth-token")
+        .is_file());
+    assert_eq!(
+        std::fs::read_to_string(gemini.join("settings.json")).unwrap(),
+        "{}"
+    );
+    assert!(h.runs().is_empty());
+}
+
+#[test]
+fn agy_profile_may_follow_native_flags_and_print_follows_the_delimiter() {
+    let h = AgyHarness::new();
+    let stub = h.stub("agy", true, "");
+    h.configure(&stub, &[], "[tools.agy.profiles.work]\n");
+
+    let output = h.rtr(&["agy", "--model", "m", "-p", "work"]);
+    assert!(output.status.success(), "{output:?}");
+    let output = h.rtr(&["agy", "-p", "work", "--", "-p", "prompt"]);
+    assert!(output.status.success(), "{output:?}");
+
+    let runs = h.runs();
+    assert_eq!(runs.len(), 2, "{runs:?}");
+    let home = h.real_home("work");
+    assert_eq!(h.resolve_app_data_dir(&runs[0].args[0]), home);
+    assert_eq!(runs[0].args[1..], ["--model", "m"]);
+    assert_eq!(h.resolve_app_data_dir(&runs[1].args[0]), home);
+    assert_eq!(runs[1].args[1..], ["-p", "prompt"]);
+}
+
+#[test]
+fn agy_symlinked_command_runs_the_hashed_target_not_the_link() {
+    let h = AgyHarness::new();
+    let script_path = h.root.join("script-path.txt");
+    // The kernel hands a `#!` script the path it executed as `$0`.
+    let stub = h.stub(
+        "agy",
+        true,
+        &format!("printf '%s' \"$0\" > '{}'", script_path.display()),
+    );
+    let link = h.root.join("agy-link");
+    std::os::unix::fs::symlink(&stub, &link).unwrap();
+    h.configure(&link, &[], "[tools.agy.profiles.work]\n");
+
+    let output = h.rtr(&["agy", "-p", "work"]);
+
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(h.runs().len(), 1);
+    assert_eq!(
+        std::fs::read_to_string(&script_path).unwrap(),
+        stub.canonicalize().unwrap().display().to_string()
+    );
+}

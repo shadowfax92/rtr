@@ -359,14 +359,18 @@ fn from_store(store: &Store, tool: &str) -> Availability {
 /// session catalog or indexing user dialogue. Native homes remain read-only.
 fn recent_statuses(paths: &Paths, tool_name: &str, profile: &str) -> Result<Vec<SessionStatus>> {
     let home = paths.profile_home_dir(tool_name, profile);
-    let files = if tool_name == "claude" {
-        let mut files = Vec::new();
-        for project in crate::conversations::directories_if_exists(&home.join("projects"))? {
-            files.extend(crate::conversations::jsonl_files(&project)?);
+    let files = match tool_name {
+        "claude" => {
+            let mut files = Vec::new();
+            for project in crate::conversations::directories_if_exists(&home.join("projects"))? {
+                files.extend(crate::conversations::jsonl_files(&project)?);
+            }
+            files
         }
-        files
-    } else {
-        crate::conversations::codex_transcript_files(&home)?
+        "codex" => crate::conversations::codex_transcript_files(&home)?,
+        // rtr has no reader for AGY's usage state, so AGY never reports a
+        // limit and its rotation is not quota-aware.
+        _ => return Ok(Vec::new()),
     };
     let mut recent = files
         .into_iter()
@@ -487,5 +491,21 @@ mod tests {
         let mut expired = status.limit.unwrap();
         expired.resets_at = Some(now - chrono::Duration::seconds(1));
         assert!(expired.until() < now);
+    }
+
+    #[test]
+    fn tools_without_a_usage_reader_report_no_statuses() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            config_dir: dir.path().join("config"),
+            state_dir: dir.path().join("state"),
+        };
+        // Even a home holding Codex-shaped transcripts is not read for AGY.
+        let sessions = paths
+            .profile_home_dir("agy", "work")
+            .join("sessions/2026/01/01");
+        std::fs::create_dir_all(&sessions).unwrap();
+        std::fs::write(sessions.join("rollout-x.jsonl"), "not json\n").unwrap();
+        assert!(recent_statuses(&paths, "agy", "work").unwrap().is_empty());
     }
 }

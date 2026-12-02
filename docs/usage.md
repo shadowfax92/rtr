@@ -6,7 +6,8 @@
 rtr init
 ```
 
-This creates `~/.config/rtr/config.toml` with Claude and Codex tool entries.
+This creates `~/.config/rtr/config.toml` with Claude, Codex, and AGY tool
+entries (`[tools.agy] command = ["agy"]`).
 `--force` replaces an existing file.
 
 Create and sign in to native profiles:
@@ -14,6 +15,7 @@ Create and sign in to native profiles:
 ```bash
 rtr add claude work
 rtr add codex personal
+rtr add agy work
 ```
 
 `rtr add` atomically adds the corresponding empty table, prepares the native
@@ -26,6 +28,8 @@ The resulting config entries look like:
 [tools.claude.profiles.work]
 
 [tools.codex.profiles.personal]
+
+[tools.agy.profiles.work]
 ```
 
 Profiles are enabled by default. Use `rtr disable` / `rtr enable` (below) to
@@ -98,14 +102,21 @@ skills_source = "shared/codex-skills"
 
 [tools.codex.profiles.personal]
 bypass = true
+
+[tools.agy]
+command = ["agy"]
+args = ["--model", "<model>", "--effort", "high"]
+
+[tools.agy.profiles.work]
+[tools.agy.profiles.personal]
 ```
 
 | Field | Meaning |
 |---|---|
-| `command` | Executable and immutable leading arguments |
+| `command` | Executable and immutable leading arguments; for AGY, `command[0]` must be the AGY executable itself (see [AGY Profiles](#agy-profiles)) |
 | `args` | Native defaults for every launch; explicit runtime model/effort/config options override matching defaults |
 | `copy` | Optional tool-level list of `{ source, destination }` startup mappings; `[]` disables startup copying |
-| `skills_source` | Backwards-compatible skills source used only when `copy` is omitted |
+| `skills_source` | Backwards-compatible skills source used only when `copy` is omitted; rejected for `agy` |
 | `profiles.<name>.enabled` | Whether selection may use the profile; managed by `rtr enable <tool> <name>` / `rtr disable <tool> <name>` |
 | `profiles.<name>.bypass` | Whether runs use the tool's default home instead of the isolated native home; managed by `rtr bypass <tool> <name>` / `rtr unbypass <tool> <name>` |
 
@@ -121,6 +132,7 @@ are rejected instead of ignored.
 ```bash
 rtr claude -p work
 rtr codex -p personal
+rtr agy -p work
 ```
 
 All tool-owned state remains isolated under rtr's state directory.
@@ -131,6 +143,9 @@ settings, app state, sessions, plugins, and account context therefore remain
 profile-specific. On macOS, Claude keeps credential secrets in Keychain and
 uses the config path to qualify that service; rtr never accesses the secret.
 Project `.claude/*` discovery still comes from the working tree.
+
+For AGY, rtr passes `--app_data_dir` directly after the executable and sets
+`AGY_CLI_FORCE_FILE_TOKEN_STORAGE`; see [AGY Profiles](#agy-profiles).
 
 Pass tool arguments after the rtr arguments:
 
@@ -218,10 +233,12 @@ profile, and requested model on stderr. Effort appears when explicitly supplied:
 ```text
 rtr: starting claude in profile 'work' · model claude-opus-5-5 · effort xhigh
 rtr: starting codex in profile 'personal' · model gpt-5.5 · effort xhigh
+rtr: starting agy in profile 'work' · model <model> · effort high
 ```
 
 The line uses merged tool `args` and command-line overrides, including Codex
-`-c model=...` and `-c model_reasoning_effort=...`. It does not inspect layered
+`-c model=...` and `-c model_reasoning_effort=...`, and AGY `--model` /
+`-model` and `--effort` / `-effort` in spaced or `=` form. It does not inspect layered
 native settings or restored session settings; without a model argument it says
 `model native default`. Normal launches, resumes, and forks use this summary.
 
@@ -231,10 +248,12 @@ and a profile-bound picker command to stderr:
 ```text
 rtr: codex ran in profile 'personal' — resume: rtr codex -p personal resume
 rtr: claude ran in profile 'work' — resume: rtr claude -p work -r
+rtr: agy ran in profile 'work' — resume: rtr agy -p work -c
 ```
 
 Codex uses its `resume` subcommand; Claude uses its `--resume` flag. Both open
-the tool's session picker inside the same native profile home that just ran. A
+the tool's session picker inside the same native profile home that just ran.
+AGY uses `-c`, which continues the profile's most recent conversation. A
 non-zero child exit appends ` (exit N)` and rtr still returns that exit code.
 
 Interactive stderr uses color. Redirected or otherwise non-TTY stderr emits the
@@ -250,7 +269,8 @@ show them; exact IDs resolve regardless of this flag. Multi-file Codex threads
 appear once, with previews and search following their live history.
 
 `rtr sessions` opens the built-in terminal picker over Claude Code and Codex
-history from every configured profile:
+history from every configured profile. AGY conversations are not included; see
+[AGY Profiles](#agy-profiles).
 
 ```bash
 rtr sessions
@@ -479,11 +499,12 @@ for forced selection and automatic rotation; `enabled` still controls whether
 it may be selected. A disabled, bypassed profile takes effect after it is
 enabled again.
 
-On a bypassed run, rtr removes inherited `CODEX_HOME`, `CLAUDE_CONFIG_DIR`, and
-`CLAUDE_SECURESTORAGE_CONFIG_DIR` values owned by the selected tool. It does not
-create the isolated profile home or run startup synchronization in either the
-isolated or default home. The real CLI then owns its normal behavior in
-`~/.codex` or `~/.claude`. Every bypassed launch prints a stderr banner with the
+On a bypassed run, rtr removes inherited `CODEX_HOME`, `CLAUDE_CONFIG_DIR`,
+`CLAUDE_SECURESTORAGE_CONFIG_DIR`, and `AGY_CLI_FORCE_FILE_TOKEN_STORAGE` values
+owned by the selected tool, and passes no `--app_data_dir` to AGY. It does not
+create the isolated profile home, run startup synchronization in either the
+isolated or default home, or run the AGY build guard. The real CLI then owns its
+normal behavior in `~/.codex`, `~/.claude`, or `~/.gemini/antigravity-cli`. Every bypassed launch prints a stderr banner with the
 profile, effect, and `rtr unbypass` command; `ls`, `show`, and `status` also
 mark it.
 
@@ -505,7 +526,7 @@ copy = [
 ```
 
 Each non-bypassed isolated launch applies the same mappings to the selected
-Codex or Claude profile home before starting the child. A source directory's
+Codex, Claude, or AGY profile home before starting the child. A source directory's
 contents replace the destination directory; a source file or symlink replaces
 the destination path. Existing destination entries not present in a source
 directory are removed. Relative source paths use `RTR_CONFIG_DIR`; relative
@@ -531,6 +552,11 @@ Defaults:
 |---|---|---|
 | Claude | `~/.claude/skills` | `$CLAUDE_CONFIG_DIR/skills` |
 | Codex | `~/.codex/skills` | `$CODEX_HOME/skills` |
+| AGY | None | None |
+
+AGY has no default skills refresh and rejects `skills_source`: with `HOME`
+unchanged it finds `~/.gemini/config/skills` and `~/.agents/skills` itself. Use
+`copy` for files that belong in each AGY profile home.
 
 Override the legacy skills source per tool:
 
@@ -552,6 +578,232 @@ the configured source or a distinct legacy `~/.codex/skills`, excluding source
 
 External relative skill symlinks are rebased so they stay usable after copying
 into a profile home. Internal and dangling relative links stay verbatim.
+
+## AGY Profiles
+
+rtr runs AGY (the Antigravity CLI, executable `agy`) with one isolated home and
+one Google sign-in per profile, like Claude Code and Codex profiles:
+
+```bash
+rtr add agy work          # create the home, start agy, sign in
+rtr add agy personal
+rtr agy -p work           # run as the work account
+rtr agy                   # rotate between enabled AGY profiles
+```
+
+`rtr init` writes `[tools.agy]` only into a new config. An existing config needs
+it added before `rtr add agy <name>`, for example with `rtr config edit`:
+
+```toml
+[tools.agy]
+command = ["agy"]
+```
+
+Everything below was verified on AGY 1.5.22. The switches rtr uses are
+undocumented: they are absent from `agy --help`, the
+[CLI reference](https://antigravity.google/docs/cli/reference.md), and the
+changelog, and an AGY update could change them.
+
+### Supported builds
+
+Isolated AGY profiles work only with a build in rtr's built-in list of verified
+builds (`AGY_VERIFIED_BUILDS` in `src/tool_specs.rs`). The list has one entry
+today:
+
+| Build | SHA-256 |
+|---|---|
+| AGY 1.5.22 (macOS arm64) | `3c7890dbe3ecd9311ff89a0b68d82acc3438d4cdd1990e5c178b412e5ed0f90d` |
+
+Any other executable is refused before anything is created or started: another
+AGY version, another platform's build, a wrapper script, or a modified file.
+After AGY updates itself, isolated launches are refused until the new build is
+verified ([Verify a new AGY build](#verify-a-new-agy-build)) and added to the
+list. Until then, `rtr bypass agy <name>` runs normal AGY with its default home
+and keychain sign-in, and the profile's own sign-in file is not used.
+
+### How rtr isolates a profile
+
+rtr starts:
+
+```text
+<command[0]> --app_data_dir=<profile home relative to ~/.gemini> <command[1..]> <configured args> <your args>
+```
+
+with `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true` in the child environment. The flag
+goes directly after the executable, before any other `command` entries, so
+nothing in `command` can stop AGY from parsing it.
+
+- `--app_data_dir` moves AGY's app-data directory (`settings.json`,
+  conversations, history, logs) to the profile home
+  `$RTR_STATE_DIR/homes/agy/<profile>`. AGY rejects absolute values, so rtr
+  passes the home relative to `~/.gemini`, using `..` segments when the home is
+  outside it. Symlinks in the profile home path are resolved first, and a
+  profile home that is `~/.gemini` itself is refused.
+- The variable makes AGY read, write, and remove its Google sign-in token only
+  at `<profile home>/antigravity-oauth-token`, never in the OS keyring. The
+  profile home is `0700`. rtr does not read, copy, or write that token.
+- `HOME` is not changed, so git, ssh, and gh keep working for commands the
+  agent runs.
+- Other environment variables pass through unchanged. `GEMINI_API_KEY` or
+  `AGY_ADC_AUTH` set in your shell applies to every AGY profile and takes the
+  place of that profile's Google sign-in wherever AGY honours it.
+
+### Build guard
+
+A build that silently ignored the variable would use the shared keyring sign-in
+without any visible change. So on every isolated AGY launch, including `add`
+and `fix`, rtr resolves the file named first in `[tools.agy].command`, computes
+its SHA-256, and requires the digest to equal a [supported build](#supported-builds).
+rtr reads the file and never runs it. There is no cached verdict or state file:
+the file is hashed on each isolated launch, which took about 0.1 seconds for
+the roughly 230 MB AGY 1.5.22 executable on an Apple silicon Mac with the file
+already cached.
+
+rtr then starts the child from the exact file it hashed (`argv[0]` stays the
+configured name), so `PATH`, the working directory, or a retargeted symlink
+cannot swap the executable between the check and the launch.
+
+Put the real `agy` executable first in `command`; a wrapper script has a
+different digest and is refused. rtr also fails closed when it cannot resolve
+`command[0]` to an executable regular file: not found, `PATH` unset, a
+directory, or a FIFO, or when the file cannot be read. Every refusal happens
+before anything is created or started and gives the `rtr bypass agy <name>`
+command. For a build that is not on the list, the message names the
+executable's path and the first 12 hex characters of its digest, lists the
+supported builds, and points to this section. When `rtr add agy <name>` is refused, `config.toml`
+is left unchanged.
+
+AGY lets the last `--app_data_dir` win, so on an isolated launch rtr refuses
+`--app_data_dir` (or `-app_data_dir`) anywhere in `command[1..]` or the
+arguments, including after `--`.
+
+After the sign-in run of `rtr add agy` and `rtr fix agy`, rtr warns if
+`<home>/antigravity-oauth-token` is missing. Treat it as a secondary signal: an
+API-key sign-in never writes the file, and an old file can remain from an
+earlier sign-in. If you signed in with Google and see the warning, check
+`agy --version` before relying on the profile.
+
+### Verify a new AGY build
+
+A build becomes supported only after it passes the verification script and its
+digest is added to `AGY_VERIFIED_BUILDS`:
+
+```bash
+scripts/verify-agy-build.sh                  # agy on PATH
+scripts/verify-agy-build.sh /path/to/agy
+```
+
+The script needs macOS `sandbox-exec`. It copies the executable into a scratch
+directory and hashes and runs only that copy, so the printed digest is the file
+that was exercised. The copy runs only inside a sandbox with a throwaway `HOME`:
+no IP network beyond loopback, no keychain tool or security services, no
+`launchctl`, and no writes under your real home. It makes three runs:
+
+| Run | AGY must |
+|---|---|
+| Isolated (`--app_data_dir` and the variable) | log the given directory as its app data dir, report forced file token storage, make no keyring attempt, write its state there, create no default app dir, and ask for authentication |
+| Credential file | fail to parse a planted `antigravity-oauth-token` in that directory (so that file is what it reads), make no keyring attempt, and leave the file in place |
+| Control (no switches) | use the default app dir, not force file storage, and attempt the keyring, which shows the checks can tell the difference |
+
+On success it prints the `VerifiedBuild { sha256, label }` entry to add to
+`AGY_VERIFIED_BUILDS` in `src/tool_specs.rs`; then rebuild and reinstall rtr
+(`make install`). On any failure it says the build is not verified and exits 1;
+keep using `rtr bypass` for that build. It ends every process it started and
+checks that none is left.
+
+The script never signs in, so what AGY does with a real token stays unverified.
+The digest covers the `agy` executable only. Helper programs AGY places in its
+app-data directory (`bin/agentapi`, `bin/webm_encoder` in 1.5.22) are outside
+it; in an isolated profile the verified executable creates them inside the
+profile home.
+
+### Bypass
+
+`rtr bypass agy <name>` runs plain `agy` with your configured and typed
+arguments, no `--app_data_dir`, and `AGY_CLI_FORCE_FILE_TOKEN_STORAGE` removed.
+A bypassed AGY profile, and plain `agy`, use AGY's default home and its keychain
+item: a shared sign-in for launches under the same macOS login.
+
+### What is not verified
+
+A live Google sign-in round trip in file mode has not been verified by rtr's
+tests; it needs a real account. Your first `rtr add agy <name>` is that test.
+Background AGY services started from a profile (`agy remote-control`) were not
+checked.
+
+### What stays shared
+
+These are shared by every AGY profile under the same macOS login:
+
+- `~/.gemini/config/` (skills, plugins, MCP servers, rules, projects);
+- plugin and MCP-server sign-ins (keychain service `antigravity.plugins`, plus
+  `~/Library/Application Support/antigravity/credential-user-scope`);
+- an API key saved through AGY's Gemini-API-key sign-in;
+- `GEMINI_API_KEY` or `AGY_ADC_AUTH` set in the shell that runs rtr.
+
+Running two profiles with different accounts at once can make plugin sign-ins
+flip between users.
+
+### Quota and conversations
+
+rtr records AGY runs without quota-aware account rotation. Rotation and
+`rtr weight` work across AGY profiles, but rtr cannot read AGY's usage limits:
+
+- automatic selection never skips an exhausted AGY account;
+- `rtr ls` shows `-` in the AGY usage columns;
+- AGY never causes exit 75, except when no AGY profile is enabled.
+
+Disable an exhausted profile by hand with `rtr disable agy <name>` and enable it
+again after its reset.
+
+`rtr sessions`, `resume`, `fork`, and `session` do not cover AGY; `-t` still
+accepts only `claude` or `codex`. Continue or resume inside one profile through
+AGY itself:
+
+```bash
+rtr agy -p work -c          # continue the most recent conversation
+rtr agy -p work -r <id>     # resume a conversation by ID
+```
+
+The exit summary prints `resume: rtr agy -p <name> -c`.
+
+### Settings and skills
+
+Each AGY profile starts with AGY's default settings. A `copy` mapping can seed
+files into each profile home on every isolated launch:
+
+```toml
+[tools.agy]
+command = ["agy"]
+copy = [
+  { source = "~/.gemini/antigravity-cli/settings.json", destination = "settings.json" },
+]
+```
+
+`skills_source` is rejected for `agy`, and there is no default skills refresh:
+AGY finds `~/.gemini/config/skills` and `~/.agents/skills` itself.
+
+### Arguments
+
+AGY's own `-p` means `--print <prompt>`. rtr owns `-p` / `--profile` before
+`--`, so pass AGY's after it:
+
+```bash
+rtr agy -p work -- -p "summarize this repo"
+```
+
+When AGY options repeat across `[tools.agy].args` and the command line, the
+rightmost of `--model` / `-model`, `--effort` / `-effort`, `--mode` / `-mode`
+(spaced or `=` form) and the bare `--dangerously-skip-permissions` wins, and rtr
+removes earlier duplicates before launching AGY. Merging stops recognizing
+options at `--`; arguments after it pass to AGY as written.
+
+### Compatibility
+
+`rtr paths -j` lists AGY profiles with an empty `home_env` and a `home_flag` of
+`"--app_data_dir"`; Claude and Codex records are unchanged. A `config.toml` containing `[tools.agy]` is
+rejected by rtr builds older than AGY support ("unsupported subscription tool"),
+so update every machine that shares the config.
 
 ## Inspect Profiles and Usage
 
@@ -636,7 +888,20 @@ Version 1 has this shape:
 }
 ```
 
-The array includes all configured Claude and Codex profiles in deterministic
+AGY has no home variable. Its records set `home_env` to `""` and add a
+`home_flag` field naming the flag rtr passes:
+
+```json
+{"tool": "agy", "profile": "work", "home_env": "", "home_flag": "--app_data_dir",
+ "home": "/path/to/rtr/state/homes/agy/work", "enabled": true, "bypass": false,
+ "exists": true}
+```
+
+`home` is still the absolute profile home; rtr passes it to AGY relative to
+`~/.gemini`. Claude and Codex records are unchanged and have no `home_flag`.
+Consumers that select a home by `home_env` should check `home_flag` too.
+
+The array includes all configured Claude, Codex, and AGY profiles in deterministic
 tool/profile order, including profiles that are disabled, bypassed, or whose
 isolated home does not exist yet. `home` always names the isolated historical
 data location. When `bypass` is true, current launches use the tool's default
@@ -660,6 +925,9 @@ The defaults are:
 - Config: `~/.config/rtr`
 - State, native homes, and usage: `~/.local/state/rtr`
 
+AGY profile launches also set `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true` for the
+child; bypassed launches remove it. `HOME` is never changed.
+
 ## Files
 
 | Path | Purpose |
@@ -668,6 +936,7 @@ The defaults are:
 | `~/.local/state/rtr/homes/<tool>/<profile>/` | Isolated native tool home |
 | `~/.local/state/rtr/state.toml` | Equal-rotation cursors and weighted scheduling progress |
 | `~/.local/state/rtr/usage.jsonl` | Per-launch tool, profile, timestamp, exit code, and bypass marker when active |
+| `~/.local/state/rtr/homes/agy/<profile>/antigravity-oauth-token` | AGY's Google sign-in token, written and read by AGY only |
 
 ## Errors
 
@@ -680,6 +949,17 @@ The defaults are:
 - An unknown config or state field fails parsing.
 - Child spawn failures name the configured executable and record an event with
   no exit code.
+- An AGY `command[0]` that cannot be resolved to an executable regular file, or
+  whose SHA-256 is not a supported build (including a wrapper script, another
+  AGY version, or a modified file), is refused before an isolated launch with a
+  pointer to `rtr bypass agy <name>`. A refused `rtr add agy` leaves
+  `config.toml` unchanged.
+- `--app_data_dir` in `command[1..]` or the arguments of an isolated AGY launch
+  is refused, including after `--`.
+- A profile home that resolves to `~/.gemini` itself is refused.
+- `skills_source` under `[tools.agy]` is rejected with a pointer to `copy`.
+- rtr builds older than AGY support reject a config containing `[tools.agy]`
+  with "unsupported subscription tool".
 
 
 ## Usage limits and watchdogs

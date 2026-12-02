@@ -12,11 +12,29 @@ use crate::paths::Paths;
 use crate::state::State;
 use crate::{tool_specs, usage};
 
+/// What selecting an isolated profile home adds to the child process.
+///
+/// Tools that read their home from the environment only fill `env`. AGY takes
+/// its home as an argument, so `arg_prefix` carries that flag directly after
+/// the program, ahead of `command[1..]`: a configured `--`, a value flag, or a
+/// subcommand there would otherwise stop AGY from parsing it. `executable` is
+/// the exact file the isolation guard verified; the child is started from it
+/// so nothing can swap the program between check and spawn. The default (no
+/// env, prefix, or executable) is a bypassed launch that spawns by name.
+#[derive(Debug, Default)]
+struct NativeLaunch {
+    env: Vec<(String, std::ffi::OsString)>,
+    arg_prefix: Vec<String>,
+    executable: Option<PathBuf>,
+}
+
 #[derive(Debug)]
 struct PreparedSubscriptionRun {
     profile_name: String,
+    /// Configured defaults merged with runtime arguments; what the startup
+    /// summary describes.
     child_args: Vec<String>,
-    child_env: Vec<(String, std::ffi::OsString)>,
+    launch: NativeLaunch,
     child_env_remove: Vec<String>,
     child_cwd: Option<PathBuf>,
     bypass: bool,
@@ -67,8 +85,9 @@ pub(crate) fn prepare_fork_run(
             forced_profile,
             true,
         )?;
+        let launch = prepare_native_profile_launch(paths, spec, &tool, &profile_name)?;
         Ok(PreparedSubscriptionRun {
-            child_env: prepare_native_profile_env(paths, spec, &tool, &profile_name)?,
+            launch,
             profile_name,
             child_args: Vec::new(),
             child_env_remove: Vec::new(),
@@ -220,49 +239,148 @@ fn prepare_subscription_run(
     if !profile.enabled {
         bail!("profile '{}/{}' is disabled", spec.name, profile_name);
     }
-    let (child_env, child_env_remove) = if profile.bypass {
-        (Vec::new(), native_home_env_keys(spec))
+    let (launch, child_env_remove) = if profile.bypass {
+        let remove = spec.native_home_env_keys().into_iter().map(str::to_string);
+        (NativeLaunch::default(), remove.collect())
     } else {
         (
-            prepare_native_profile_env(paths, spec, tool, profile_name)?,
+            prepare_native_profile_launch(paths, spec, tool, profile_name)?,
             Vec::new(),
         )
     };
     Ok(PreparedSubscriptionRun {
         profile_name: profile_name.to_string(),
         child_args: merge_tool_args(spec.name, &tool.args, runtime_args),
-        child_env,
+        launch,
         child_env_remove,
         child_cwd: None,
         bypass: profile.bypass,
     })
 }
 
-fn native_home_env_keys(spec: &tool_specs::ToolSpec) -> Vec<String> {
-    let mut keys = vec![spec.native_home_env.to_string()];
-    if let Some(key) = spec.native_secure_storage_env {
-        keys.push(key.to_string());
-    }
-    keys
-}
-
-fn prepare_native_profile_env(
+/// Prepare one profile's isolated native home and how the child selects it.
+///
+/// This is the one place launches, resumes, forks, and repairs turn a profile
+/// into native state: the RTR-owned home is created and synchronized here, then
+/// named through the tool's own mechanism. Callers that skip this (bypass) get
+/// the native CLI's default home and its machine-wide sign-in instead.
+fn prepare_native_profile_launch(
     paths: &Paths,
     spec: &tool_specs::ToolSpec,
     tool: &Tool,
     profile_name: &str,
-) -> Result<Vec<(String, std::ffi::OsString)>> {
+) -> Result<NativeLaunch> {
+    // Verify before creating anything: an unverified build must leave no
+    // profile state behind and must never be started under a profile's name.
+    let executable = crate::native_guard::verify_isolation_support(spec, tool, profile_name)?;
     let home = paths.ensure_profile_home_dir(spec.name, profile_name)?;
     let user_home = crate::home_dir()?;
     sync_profile_startup(spec, tool, &home, &paths.config_dir, &user_home)?;
-    let mut env = vec![(
-        spec.native_home_env.to_string(),
-        home.clone().into_os_string(),
-    )];
-    if let Some(key) = spec.native_secure_storage_env {
-        env.push((key.to_string(), home.into_os_string()));
+    match spec.native_home {
+        tool_specs::NativeHome::Env {
+            home: home_env,
+            secure_storage,
+        } => {
+            let mut env = vec![(home_env.to_string(), home.clone().into_os_string())];
+            if let Some(key) = secure_storage {
+                env.push((key.to_string(), home.into_os_string()));
+            }
+            Ok(NativeLaunch {
+                env,
+                arg_prefix: Vec::new(),
+                executable,
+            })
+        }
+        tool_specs::NativeHome::RelativeFlag {
+            flag, base, env, ..
+        } => {
+            let mut base_dir = user_home;
+            base_dir.extend(base);
+            let relative = relative_native_home(&base_dir, &home)?;
+            Ok(NativeLaunch {
+                env: env
+                    .iter()
+                    .map(|(key, value)| (key.to_string(), std::ffi::OsString::from(value)))
+                    .collect(),
+                arg_prefix: vec![format!("{flag}={relative}")],
+                executable,
+            })
+        }
     }
-    Ok(env)
+}
+
+/// Express `home` relative to `base` for a CLI that rejects absolute homes.
+///
+/// AGY joins this value onto `$HOME/.gemini` and cleans the result lexically,
+/// treating `HOME` as text, so `base` stays lexical: a `..` here must cancel a
+/// component of `base` exactly as AGY's cleaning will. `home` already exists
+/// and is canonicalized, so the result lands on the real directory however the
+/// state dir was reached (symlinks, `..`). The result is argv text, hence the
+/// UTF-8 requirement. A home equal to the base would be AGY's own default
+/// directory, which no profile may share.
+fn relative_native_home(base: &Path, home: &Path) -> Result<String> {
+    let base = if base.is_absolute() {
+        lexical_normalize(base)
+    } else {
+        lexical_normalize(
+            &std::env::current_dir()
+                .context("resolving the current directory")?
+                .join(base),
+        )
+    };
+    let home = home
+        .canonicalize()
+        .with_context(|| format!("resolving native home {}", home.display()))?;
+    if home == base {
+        bail!(
+            "native home {} is the native CLI's own base directory; choose another RTR_STATE_DIR",
+            home.display()
+        );
+    }
+    let shared = base
+        .components()
+        .zip(home.components())
+        .take_while(|(left, right)| left == right)
+        .count();
+    let mut relative = PathBuf::new();
+    for _ in base.components().skip(shared) {
+        relative.push("..");
+    }
+    relative.extend(home.components().skip(shared));
+    relative
+        .to_str()
+        .map(str::to_string)
+        .with_context(|| format!("native home {} is not valid UTF-8", home.display()))
+}
+
+/// Refuse arguments that would move an isolated launch out of its profile home.
+///
+/// AGY's parser lets the last `--app_data_dir` win, so a copy in the configured
+/// command, configured args, or runtime args would silently run another
+/// directory under this profile's credentials policy. The scan deliberately
+/// does not stop at `--`: a Go value flag takes the next token as its value even
+/// when that token is `--` (`--model -- --app_data_dir=x`), and a false positive
+/// only costs a clear error. Bypassed launches have no prefix and may pass it.
+fn reject_reserved_home_flag<'a>(
+    spec: &tool_specs::ToolSpec,
+    profile_name: &str,
+    args: impl IntoIterator<Item = &'a String>,
+) -> Result<()> {
+    let tool_specs::NativeHome::RelativeFlag { flag, .. } = spec.native_home else {
+        return Ok(());
+    };
+    let reserved = flag.trim_start_matches('-');
+    for argument in args {
+        if tool_specs::split_go_flag(argument).is_some_and(|(name, _)| name == reserved) {
+            bail!(
+                "{flag} is set by rtr for {}/{profile_name}; remove it from [tools.{}] or the invocation, or run the native default home with `{}`",
+                spec.name,
+                spec.name,
+                crate::profiles::bypass_command(spec.name, profile_name)
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Refresh the selected native home using either explicit copy mappings or the
@@ -277,6 +395,10 @@ fn sync_profile_startup(
     crate::file_lock::with_exclusive_lock(&profile_home.join(".skills-sync.lock"), || {
         if let Some(mappings) = &tool.copy {
             sync_copy_mappings_locked(spec, mappings, profile_home, config_dir, home)
+        } else if tool.skills_source.is_none() && spec.default_skills_source.is_empty() {
+            // The CLI discovers shared skills itself (AGY keeps `HOME`), so
+            // there is no default tree to refresh into this profile.
+            Ok(())
         } else {
             sync_profile_skills_locked(spec, tool, profile_home, config_dir, home)
         }
@@ -1100,7 +1222,7 @@ pub async fn run_isolated_profile_tool(
     let prepared = PreparedSubscriptionRun {
         profile_name: profile_name.to_string(),
         child_args: merge_tool_args(spec.name, &tool.args, runtime_args),
-        child_env: prepare_native_profile_env(paths, spec, &tool, profile_name)?,
+        launch: prepare_native_profile_launch(paths, spec, &tool, profile_name)?,
         child_env_remove: Vec::new(),
         child_cwd,
         bypass: false,
@@ -1114,6 +1236,13 @@ async fn execute_prepared_subscription_run(
     tool: &Tool,
     prepared: PreparedSubscriptionRun,
 ) -> Result<i32> {
+    if !prepared.launch.arg_prefix.is_empty() {
+        reject_reserved_home_flag(
+            spec,
+            &prepared.profile_name,
+            tool.command[1..].iter().chain(&prepared.child_args),
+        )?;
+    }
     if prepared.bypass {
         print_run_summary(&render_bypass_banner(spec, &prepared.profile_name));
     }
@@ -1128,8 +1257,8 @@ async fn execute_prepared_subscription_run(
     ));
     let result = execute_tool(
         tool,
+        prepared.launch,
         prepared.child_args,
-        prepared.child_env,
         prepared.child_env_remove,
         prepared.child_cwd,
     )
@@ -1162,7 +1291,7 @@ fn render_bypass_banner(spec: &tool_specs::ToolSpec, profile_name: &str) -> Stri
     format!(
         "rtr: bypass {target} — launching {} with its default home (no {}; undo: rtr unbypass {} {})",
         spec.name,
-        spec.native_home_env,
+        spec.home_selector(),
         spec.name,
         crate::profiles::management_profile_argument(profile_name)
     )
@@ -1182,16 +1311,20 @@ pub async fn add_subscription_profile(
             config_path.display()
         );
     }
+    // Refuse an unverifiable build before the profile is written, so a refused
+    // add leaves config.toml unchanged and can simply be retried.
+    let config = Config::load(&config_path)?;
+    crate::native_guard::verify_isolation_support(spec, config.tool(spec.name)?, profile_name)?;
     persist_new_subscription_profile(&config_path, spec, profile_name)?;
     println!("Added profile: {}/{}", spec.name, profile_name);
     println!(
-        "Native home: {}={}",
-        spec.native_home_env,
-        paths.profile_home_dir(spec.name, profile_name).display()
+        "Native home: {}",
+        spec.describe_home(&paths.profile_home_dir(spec.name, profile_name))
     );
     println!("Launching {} to sign in...", spec.name);
 
     let exit_code = run_subscription_tool(paths, spec.name, Some(profile_name), &[]).await?;
+    warn_if_sign_in_left_profile(spec, &paths.profile_home_dir(spec.name, profile_name));
     println!();
     println!(
         "Run this profile again with: rtr {} -p {}",
@@ -1239,22 +1372,53 @@ pub async fn fix_subscription_profile(
     if bypass {
         println!("{}", render_fix_bypass_note(spec, profile_name));
     }
-    println!(
-        "Native home: {}={}",
-        spec.native_home_env,
-        profile_home.display()
-    );
+    println!("Native home: {}", spec.describe_home(&profile_home));
     println!("Launching {} to re-authenticate...", spec.name);
 
     let prepared = PreparedSubscriptionRun {
         profile_name: profile_name.to_string(),
         child_args: merge_tool_args(spec.name, &tool.args, &[]),
-        child_env: prepare_native_profile_env(paths, spec, &tool, profile_name)?,
+        launch: prepare_native_profile_launch(paths, spec, &tool, profile_name)?,
         child_env_remove: Vec::new(),
         child_cwd: None,
         bypass: false,
     };
-    execute_prepared_subscription_run(paths, spec, &tool, prepared).await
+    let exit_code = execute_prepared_subscription_run(paths, spec, &tool, prepared).await?;
+    warn_if_sign_in_left_profile(spec, &profile_home);
+    Ok(exit_code)
+}
+
+/// After a sign-in run, confirm the CLI kept its credential inside the profile.
+///
+/// AGY only does so while it honors `AGY_CLI_FORCE_FILE_TOKEN_STORAGE`. That
+/// switch is undocumented: a build that drops it would silently reuse the one
+/// keyring sign-in shared by every AGY launch, and this is the only moment RTR
+/// can notice. API-key sign-ins never write the file, so this stays a warning.
+fn warn_if_sign_in_left_profile(spec: &tool_specs::ToolSpec, profile_home: &Path) {
+    let tool_specs::NativeHome::RelativeFlag {
+        env,
+        credential_file,
+        ..
+    } = spec.native_home
+    else {
+        return;
+    };
+    let credential = profile_home.join(credential_file);
+    if credential.exists() {
+        return;
+    }
+    let switches = env
+        .iter()
+        .map(|(key, _)| *key)
+        .collect::<Vec<_>>()
+        .join(", ");
+    print_run_summary(&format!(
+        "rtr: warning: {} left no sign-in at {}. If you signed in with Google, this {} build may ignore {switches} and be sharing its default keychain sign-in; check with `{} --version` and see docs/usage.md.",
+        spec.name,
+        credential.display(),
+        spec.name,
+        spec.name
+    ));
 }
 
 fn render_fix_bypass_note(spec: &tool_specs::ToolSpec, profile_name: &str) -> String {
@@ -1411,13 +1575,13 @@ fn stderr_supports_color() -> bool {
 /// Run a configured tool with inherited stdio and wrapper-safe signal handling.
 async fn execute_tool(
     tool: &Tool,
+    launch: NativeLaunch,
     child_args: Vec<String>,
-    child_env: Vec<(String, std::ffi::OsString)>,
     child_env_remove: Vec<String>,
     child_cwd: Option<PathBuf>,
 ) -> Result<i32> {
     let mut signals = ChildSignals::new()?;
-    let mut command = build_tool_command(tool, child_args, child_env, child_env_remove, child_cwd);
+    let mut command = build_tool_command(tool, launch, child_args, child_env_remove, child_cwd);
     let mut child = command
         .spawn()
         .with_context(|| format!("spawning '{}'", tool.command[0]))?;
@@ -1442,19 +1606,33 @@ async fn execute_tool(
 }
 
 /// Build a child command with rtr-owned environment changes applied.
+///
+/// argv is `command[0], <home prefix>, command[1..], child_args`. A verified
+/// launch executes the guard's canonical path while keeping the configured
+/// `command[0]` as `argv[0]`; other launches spawn by name as configured.
 fn build_tool_command(
     tool: &Tool,
+    launch: NativeLaunch,
     child_args: Vec<String>,
-    child_env: Vec<(String, std::ffi::OsString)>,
     child_env_remove: Vec<String>,
     child_cwd: Option<PathBuf>,
 ) -> Command {
-    let mut command = Command::new(&tool.command[0]);
-    command.args(&tool.command[1..]).args(child_args);
+    let mut command = match &launch.executable {
+        Some(executable) => {
+            let mut command = Command::new(executable);
+            command.arg0(&tool.command[0]);
+            command
+        }
+        None => Command::new(&tool.command[0]),
+    };
+    command
+        .args(launch.arg_prefix)
+        .args(&tool.command[1..])
+        .args(child_args);
     for key in child_env_remove {
         command.env_remove(key);
     }
-    for (key, value) in child_env {
+    for (key, value) in launch.env {
         command.env(key, value);
     }
     if let Some(cwd) = child_cwd {
@@ -1473,18 +1651,26 @@ fn build_tool_command(
 /// also lets arguments appended to a shell alias override the alias's native
 /// options. Codex `-c` entries replace only the same configuration key, while
 /// unknown options pass through unchanged so rtr never guesses their arity.
+/// AGY's Go-style parser accepts repeats (last wins), but deduplicating keeps
+/// its argv identical to what the startup summary reports. For AGY nothing at
+/// or after the first `--` is treated as an option, matching the summary.
+/// Recognition cannot also stop at the first positional: unknown flags have
+/// unknown arity, so their values are indistinguishable from positionals.
 pub(crate) fn merge_tool_args(tool: &str, defaults: &[String], runtime: &[String]) -> Vec<String> {
     let mut merged = Vec::with_capacity(defaults.len() + runtime.len());
     merged.extend_from_slice(defaults);
     merged.extend_from_slice(runtime);
 
     let mut recognized = Vec::new();
-    for (arguments, offset) in [(defaults, 0), (runtime, defaults.len())] {
+    'sources: for (arguments, offset) in [(defaults, 0), (runtime, defaults.len())] {
         // Scan the two sources independently. Otherwise a malformed default
         // such as a final `--model` could consume the invocation's first token
         // as its value and make deduplication silently delete that token.
         let mut index = 0;
         while index < arguments.len() {
+            if tool == "agy" && arguments[index] == "--" {
+                break 'sources;
+            }
             if let Some((key, consumed)) = native_arg_key(tool, arguments, index) {
                 recognized.push((offset + index, offset + index + consumed, key));
                 index += consumed;
@@ -1518,6 +1704,9 @@ enum NativeArgKey {
 
 fn native_arg_key(tool: &str, args: &[String], index: usize) -> Option<(NativeArgKey, usize)> {
     let argument = args.get(index)?.as_str();
+    if tool == "agy" {
+        return agy_arg_key(args, index);
+    }
     match (tool, argument) {
         ("claude", "--dangerously-skip-permissions") => {
             Some((NativeArgKey::Flag("dangerously-skip-permissions"), 1))
@@ -1576,6 +1765,29 @@ fn native_arg_key(tool: &str, args: &[String], index: usize) -> Option<(NativeAr
         }
         _ => None,
     }
+}
+
+/// Recognize AGY's singleton options in every spelling its Go flag parser
+/// accepts: one or two leading dashes, with the value inline after `=` or in
+/// the next argument. A boolean written with an explicit `=value` passes through
+/// untouched; AGY's own last-wins parsing then settles it.
+fn agy_arg_key(args: &[String], index: usize) -> Option<(NativeArgKey, usize)> {
+    let (name, inline_value) = tool_specs::split_go_flag(args.get(index)?)?;
+    let key = match name {
+        "dangerously-skip-permissions" if !inline_value => {
+            return Some((NativeArgKey::Flag("dangerously-skip-permissions"), 1));
+        }
+        "model" => "model",
+        "effort" => "effort",
+        "mode" => "mode",
+        _ => return None,
+    };
+    let consumed = if inline_value {
+        1
+    } else {
+        usize::from(args.get(index + 1).is_some()) + 1
+    };
+    Some((NativeArgKey::Scalar(key), consumed))
 }
 
 /// Forward a signal received by rtr to the child's process group.
@@ -1681,7 +1893,7 @@ mod tests {
         .unwrap();
 
         assert!(prepared.bypass);
-        assert!(prepared.child_env.is_empty());
+        assert!(prepared.launch.env.is_empty());
         assert_eq!(prepared.child_env_remove, vec!["CODEX_HOME"]);
         assert_eq!(prepared.child_args, vec!["exec"]);
         assert!(!paths.profile_home_dir("codex", "personal").exists());
@@ -1736,7 +1948,7 @@ mod tests {
         assert!(!prepared.bypass);
         assert!(prepared.child_env_remove.is_empty());
         assert_eq!(
-            prepared.child_env,
+            prepared.launch.env,
             vec![(
                 "CODEX_HOME".to_string(),
                 profile_home.clone().into_os_string()
@@ -1776,7 +1988,7 @@ mod tests {
         let config = Config::parse("[tools.codex]\ncommand=[\"codex\"]\n").unwrap();
         let command = build_tool_command(
             config.tool("codex").unwrap(),
-            Vec::new(),
+            NativeLaunch::default(),
             Vec::new(),
             vec!["CODEX_HOME".to_string()],
             None,
@@ -1868,6 +2080,285 @@ mod tests {
             merge_tool_args("claude", &defaults, &runtime),
             ["prompt", "--model", "claude-opus-5"]
         );
+    }
+
+    fn strings(items: &[&str]) -> Vec<String> {
+        items.iter().map(|item| item.to_string()).collect()
+    }
+
+    #[test]
+    fn relative_native_home_inverts_a_lexical_join_onto_the_base() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let at = |relative: &str| format!("{}/{relative}", root.display());
+        for directory in [
+            "h/.local/state/rtr/homes/agy/work",
+            "srv/homes/agy/work",
+            "h/.gemini/profiles/work",
+            "h/state/homes/agy",
+            "deep/a/b",
+            "deep/a/homes/agy/work",
+        ] {
+            std::fs::create_dir_all(root.join(directory)).unwrap();
+        }
+        // `statelink/..` is `deep/a` on disk but `root` as text: the home must
+        // be resolved physically, never by cleaning its `..` lexically.
+        std::os::unix::fs::symlink(root.join("deep/a/b"), root.join("statelink")).unwrap();
+
+        for (base, home, expected) in [
+            (
+                at("h/.gemini"),
+                at("h/.local/state/rtr/homes/agy/work"),
+                "../.local/state/rtr/homes/agy/work",
+            ),
+            (
+                at("h/.gemini"),
+                at("srv/homes/agy/work"),
+                "../../srv/homes/agy/work",
+            ),
+            (
+                at("h/.gemini"),
+                at("h/.gemini/profiles/work"),
+                "profiles/work",
+            ),
+            (
+                at("h/./x/../.gemini/"),
+                at("h/state/./homes/../homes/agy"),
+                "../state/homes/agy",
+            ),
+            (
+                at("h/.gemini"),
+                at("statelink/../homes/agy/work"),
+                "../../deep/a/homes/agy/work",
+            ),
+        ] {
+            let relative = relative_native_home(Path::new(&base), Path::new(&home)).unwrap();
+            assert_eq!(relative, expected, "{base} -> {home}");
+            // Joined and cleaned the way AGY does, the value reaches the home.
+            assert_eq!(
+                lexical_normalize(&Path::new(&base).join(&relative)),
+                Path::new(&home).canonicalize().unwrap(),
+                "{base} + {relative}"
+            );
+        }
+
+        let error = relative_native_home(&root.join("h/.gemini"), &root.join("h/.gemini"))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("own base directory"), "{error}");
+    }
+
+    #[test]
+    fn agy_runtime_options_replace_defaults_in_every_go_flag_spelling() {
+        let defaults = strings(&[
+            "--model",
+            "old",
+            "-effort=low",
+            "--mode",
+            "plan",
+            "--dangerously-skip-permissions",
+            "--sandbox",
+            "-unknown",
+        ]);
+        let runtime = strings(&[
+            "-model=new",
+            "--effort",
+            "high",
+            "-mode=agent",
+            "-dangerously-skip-permissions",
+            "-p",
+            "prompt",
+        ]);
+        assert_eq!(
+            merge_tool_args("agy", &defaults, &runtime),
+            strings(&[
+                "--sandbox",
+                "-unknown",
+                "-model=new",
+                "--effort",
+                "high",
+                "-mode=agent",
+                "-dangerously-skip-permissions",
+                "-p",
+                "prompt",
+            ])
+        );
+    }
+
+    #[test]
+    fn agy_malformed_default_does_not_consume_the_first_runtime_argument() {
+        // The dangling default is replaced by the runtime model; `prompt` is
+        // never taken as its value and deleted with it.
+        assert_eq!(
+            merge_tool_args(
+                "agy",
+                &strings(&["--model"]),
+                &strings(&["prompt", "-model", "m"])
+            ),
+            strings(&["prompt", "-model", "m"])
+        );
+        // With nothing replacing it, merging deletes nothing.
+        assert_eq!(
+            merge_tool_args("agy", &strings(&["--model"]), &strings(&["prompt"])),
+            strings(&["--model", "prompt"])
+        );
+    }
+
+    #[test]
+    fn agy_options_after_the_delimiter_are_never_merged() {
+        // Everything after `--` belongs to AGY verbatim, as in the summary.
+        assert_eq!(
+            merge_tool_args(
+                "agy",
+                &strings(&["--model", "a"]),
+                &strings(&["--", "--model", "b"])
+            ),
+            strings(&["--model", "a", "--", "--model", "b"])
+        );
+        assert_eq!(
+            merge_tool_args(
+                "agy",
+                &strings(&["--", "-p"]),
+                &strings(&["--model", "b", "--model", "c"])
+            ),
+            strings(&["--", "-p", "--model", "b", "--model", "c"])
+        );
+    }
+
+    #[test]
+    fn verified_launch_runs_the_checked_file_with_the_home_flag_first() {
+        let config = Config::parse("[tools.agy]\ncommand=[\"agy\", \"--\", \"sub\"]\n").unwrap();
+        let command = build_tool_command(
+            config.tool("agy").unwrap(),
+            NativeLaunch {
+                env: Vec::new(),
+                arg_prefix: strings(&["--app_data_dir=../p"]),
+                executable: Some(PathBuf::from("/verified/agy")),
+            },
+            strings(&["--model", "m"]),
+            Vec::new(),
+            None,
+        );
+        let command = command.as_std();
+        assert_eq!(command.get_program(), "/verified/agy");
+        assert_eq!(
+            command.get_args().collect::<Vec<_>>(),
+            ["--app_data_dir=../p", "--", "sub", "--model", "m"]
+        );
+    }
+
+    #[test]
+    fn reserved_home_flag_is_rejected_anywhere_for_agy_only() {
+        let agy = tool_specs::get("agy").unwrap();
+        for args in [
+            strings(&["--app_data_dir=x"]),
+            strings(&["--model", "m", "-app_data_dir", "x"]),
+            // A Go value flag swallows `--`, so the flag after it still parses.
+            strings(&["--model", "--", "--app_data_dir=x"]),
+            strings(&["--", "--app_data_dir=x"]),
+        ] {
+            let error = reject_reserved_home_flag(agy, "work team", &args)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("--app_data_dir is set by rtr"), "{error}");
+            assert!(error.contains("rtr bypass agy 'work team'"), "{error}");
+        }
+        reject_reserved_home_flag(agy, "work", &strings(&["--model", "m", "-p", "x"])).unwrap();
+        reject_reserved_home_flag(
+            tool_specs::get("codex").unwrap(),
+            "work",
+            &strings(&["--app_data_dir=x"]),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn render_exit_summary_uses_agy_continue_flag() {
+        assert_eq!(
+            render_exit_summary(tool_specs::get("agy").unwrap(), "work", 0, false),
+            "rtr: agy ran in profile 'work' — resume: rtr agy -p work -c"
+        );
+    }
+
+    /// Config whose `agy` command is a stub the isolation guard accepts.
+    fn agy_config(dir: &Path, profile: &str) -> Config {
+        let stub = dir.join("agy");
+        crate::native_guard::test_support::accepted_agy_stub(&stub);
+        Config::parse(&format!(
+            "[tools.agy]\ncommand=[{}]\n[tools.agy.profiles.work]\n{profile}",
+            toml_path(&stub)
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn isolated_agy_prepare_names_its_home_with_a_relative_flag() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = test_paths(dir.path());
+        let config = agy_config(dir.path(), "");
+        let prepared = prepare_subscription_run(
+            &paths,
+            tool_specs::get("agy").unwrap(),
+            config.tool("agy").unwrap(),
+            "work",
+            &strings(&["--model", "m"]),
+        )
+        .unwrap();
+        let profile_home = paths.profile_home_dir("agy", "work");
+
+        // Reads $HOME only to compute the value; nothing under it is touched.
+        let base = crate::home_dir().unwrap().join(".gemini");
+        let [prefix] = prepared.launch.arg_prefix.as_slice() else {
+            panic!(
+                "expected one prefix argument: {:?}",
+                prepared.launch.arg_prefix
+            );
+        };
+        let relative = prefix.strip_prefix("--app_data_dir=").unwrap();
+        assert!(!Path::new(relative).is_absolute(), "{relative}");
+        assert_eq!(
+            lexical_normalize(&base.join(relative)),
+            profile_home.canonicalize().unwrap()
+        );
+        assert_eq!(
+            prepared.launch.executable,
+            Some(dir.path().join("agy").canonicalize().unwrap())
+        );
+        assert_eq!(
+            prepared.launch.env,
+            vec![(
+                "AGY_CLI_FORCE_FILE_TOKEN_STORAGE".to_string(),
+                std::ffi::OsString::from("true")
+            )]
+        );
+        assert!(prepared.child_env_remove.is_empty());
+        assert_eq!(prepared.child_args, strings(&["--model", "m"]));
+        assert!(profile_home.is_dir());
+    }
+
+    #[test]
+    fn bypassed_agy_prepare_has_no_prefix_and_removes_the_storage_switch() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = test_paths(dir.path());
+        let config = agy_config(dir.path(), "bypass=true\n");
+        let prepared = prepare_subscription_run(
+            &paths,
+            tool_specs::get("agy").unwrap(),
+            config.tool("agy").unwrap(),
+            "work",
+            &[],
+        )
+        .unwrap();
+
+        assert!(prepared.bypass);
+        assert!(prepared.launch.arg_prefix.is_empty());
+        assert!(prepared.launch.env.is_empty());
+        assert_eq!(prepared.launch.executable, None);
+        assert_eq!(
+            prepared.child_env_remove,
+            vec!["AGY_CLI_FORCE_FILE_TOKEN_STORAGE"]
+        );
+        assert!(!paths.profile_home_dir("agy", "work").exists());
     }
 
     #[test]

@@ -10,6 +10,9 @@ pub(crate) struct LaunchSettings {
 
 impl LaunchSettings {
     pub fn from_args(tool: &str, args: &[String]) -> Self {
+        if tool == "agy" {
+            return Self::from_agy_args(args);
+        }
         let mut model = None;
         let mut config_model = None;
         let mut effort = None;
@@ -67,6 +70,45 @@ impl LaunchSettings {
             model: model.or(config_model),
             effort,
         }
+    }
+
+    /// AGY's Go-style parser accepts one or two dashes and an inline or spaced
+    /// value. Option recognition is shared with the runner's argument merge so
+    /// the summary always describes the flags AGY will actually honor.
+    fn from_agy_args(args: &[String]) -> Self {
+        let mut settings = Self {
+            model: None,
+            effort: None,
+        };
+        let mut index = 0;
+        while index < args.len() {
+            let argument = &args[index];
+            if argument == "--" {
+                break;
+            }
+            let Some((name, inline)) = crate::tool_specs::split_go_flag(argument) else {
+                index += 1;
+                continue;
+            };
+            let slot = match name {
+                "model" => &mut settings.model,
+                "effort" => &mut settings.effort,
+                _ => {
+                    index += 1;
+                    continue;
+                }
+            };
+            let value = if inline {
+                argument.split_once('=').map(|(_, value)| value)
+            } else {
+                args.get(index + 1).map(String::as_str)
+            };
+            if let Some(value) = value {
+                *slot = Some(single_line(value));
+            }
+            index += if inline { 1 } else { 2 };
+        }
+        settings
     }
 }
 
@@ -139,4 +181,44 @@ pub(crate) fn inherit(
     let args = crate::runner::merge_tool_args(&conversation.tool, &inherited, runtime);
     let merged = crate::runner::merge_tool_args(&conversation.tool, defaults, &args);
     Ok((args, LaunchSettings::from_args(&conversation.tool, &merged)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn settings(tool: &str, args: &[&str]) -> (Option<String>, Option<String>) {
+        let args: Vec<String> = args.iter().map(|arg| arg.to_string()).collect();
+        let settings = LaunchSettings::from_args(tool, &args);
+        (settings.model, settings.effort)
+    }
+
+    #[test]
+    fn agy_reads_model_and_effort_in_every_go_flag_spelling() {
+        let expected = (Some("m".to_string()), Some("high".to_string()));
+        for args in [
+            &["--model", "m", "--effort", "high"][..],
+            &["-model", "m", "-effort", "high"],
+            &["--model=m", "--effort=high"],
+            &["-model=m", "-effort=high"],
+            &[
+                "--model", "old", "-p", "prompt", "-model=m", "--effort", "high",
+            ],
+        ] {
+            assert_eq!(settings("agy", args), expected, "{args:?}");
+        }
+    }
+
+    #[test]
+    fn agy_stops_at_the_delimiter_and_ignores_other_options() {
+        assert_eq!(
+            settings(
+                "agy",
+                &["--mode", "plan", "--model", "m", "--", "--effort", "max"]
+            ),
+            (Some("m".to_string()), None)
+        );
+        // Claude's spelling rules do not apply to AGY's single-dash form.
+        assert_eq!(settings("claude", &["-model", "m"]), (None, None));
+    }
 }

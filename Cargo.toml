@@ -2,7 +2,7 @@
 name = "rtr"
 version = "0.1.0"
 edition = "2021"
-description = "Native profile launcher for Claude Code and Codex"
+description = "Native profile launcher for Claude Code, Codex, and AGY"
 license = "MIT OR Apache-2.0"
 
 [[bin]]
@@ -26,6 +26,11 @@ crossterm = "0.29"
 uuid = { version = "1", features = ["v4"] }
 tempfile = "3"
 memmap2 = "0.9"
+sha2 = "0.11"
+
+[features]
+fixture-builds = []
 
 [dev-dependencies]
 vt100 = "0.16"
+rtr = { path = ".", features = ["fixture-builds"] }
