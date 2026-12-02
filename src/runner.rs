@@ -270,10 +270,9 @@ fn prepare_native_profile_launch(
     tool: &Tool,
     profile_name: &str,
 ) -> Result<NativeLaunch> {
-    // Verify before creating anything: a build RTR cannot isolate must leave no
+    // Verify before creating anything: an unverified build must leave no
     // profile state behind and must never be started under a profile's name.
-    let executable =
-        crate::native_guard::verify_isolation_support(paths, spec, tool, profile_name)?;
+    let executable = crate::native_guard::verify_isolation_support(spec, tool, profile_name)?;
     let home = paths.ensure_profile_home_dir(spec.name, profile_name)?;
     let user_home = crate::home_dir()?;
     sync_profile_startup(spec, tool, &home, &paths.config_dir, &user_home)?;
@@ -1315,12 +1314,7 @@ pub async fn add_subscription_profile(
     // Refuse an unverifiable build before the profile is written, so a refused
     // add leaves config.toml unchanged and can simply be retried.
     let config = Config::load(&config_path)?;
-    crate::native_guard::verify_isolation_support(
-        paths,
-        spec,
-        config.tool(spec.name)?,
-        profile_name,
-    )?;
+    crate::native_guard::verify_isolation_support(spec, config.tool(spec.name)?, profile_name)?;
     persist_new_subscription_profile(&config_path, spec, profile_name)?;
     println!("Added profile: {}/{}", spec.name, profile_name);
     println!(
@@ -2289,7 +2283,7 @@ mod tests {
     /// Config whose `agy` command is a stub the isolation guard accepts.
     fn agy_config(dir: &Path, profile: &str) -> Config {
         let stub = dir.join("agy");
-        crate::native_guard::test_support::marked_agy_stub(&stub);
+        crate::native_guard::test_support::accepted_agy_stub(&stub);
         Config::parse(&format!(
             "[tools.agy]\ncommand=[{}]\n[tools.agy.profiles.work]\n{profile}",
             toml_path(&stub)

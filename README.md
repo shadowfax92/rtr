@@ -372,6 +372,15 @@ switches that are undocumented: they are absent from `agy --help`, the
 [CLI reference](https://antigravity.google/docs/cli/reference.md), and the
 changelog. rtr verified them on AGY 1.5.22, and an AGY update could change them.
 
+**Supported builds.** Isolated AGY profiles work only with a build in rtr's
+built-in list of verified builds. Today that is one build: AGY 1.5.22 for macOS
+arm64. Any other executable is refused before anything is created or started:
+another AGY version, another platform's build, a wrapper script, or a modified
+file. After AGY updates itself, isolated launches are refused until the new
+build is verified and added. Until then, `rtr bypass agy <name>` runs normal
+AGY with its default home and keychain sign-in, and the profile's own sign-in
+file is not used.
+
 - **How it works.** rtr starts
   `agy --app_data_dir=<profile home relative to ~/.gemini> <args>` with
   `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true`. The flag moves AGY's settings,
@@ -379,16 +388,18 @@ changelog. rtr verified them on AGY 1.5.22, and an AGY update could change them.
   variable makes AGY keep its Google sign-in token only in
   `<profile home>/antigravity-oauth-token`, never in the OS keyring. `HOME` is
   unchanged, so git, ssh, and gh keep working for the agent.
-- **Build guard.** Before an isolated launch, rtr reads (never runs) the file
-  named first in `[tools.agy].command` and requires three literal strings: the
-  variable name, the log line that reports its effect, and the flag's
-  validation message. Put the real `agy` executable first in `command`; a
-  wrapper script lacks the strings and is refused. A file without them, or one
-  rtr cannot resolve to an executable file, is refused before anything is
-  created or started, with a pointer to `rtr bypass agy <name>`, and `rtr add`
-  then leaves `config.toml` unchanged. rtr starts the exact file it checked.
-  It also refuses a user-supplied `--app_data_dir` anywhere in `command` or the
+- **Build guard.** On every isolated launch, rtr computes the SHA-256 of the
+  file named first in `[tools.agy].command` (it reads the file, never runs it)
+  and requires it to match a verified build. Put the real `agy` executable first
+  in `command`. A file that does not match, or one rtr cannot resolve to an
+  executable file, is refused with a pointer to `rtr bypass agy <name>`, and a
+  refused `rtr add` leaves `config.toml` unchanged. rtr starts the exact file it
+  hashed. It also refuses a user-supplied `--app_data_dir` anywhere in `command` or the
   arguments, and warns after `add` or `fix` if no sign-in file appeared.
+- **New builds.** `scripts/verify-agy-build.sh [path/to/agy]` checks a build in
+  a macOS sandbox and prints the entry to add to `AGY_VERIFIED_BUILDS` in
+  `src/tool_specs.rs`; then rebuild and reinstall rtr. See
+  [Verify a new AGY build](docs/usage.md#verify-a-new-agy-build).
 - **Not yet verified.** A live Google sign-in in file mode has not been tested
   by rtr; your first `rtr add agy <name>` is that test.
 - **Still shared.** `~/.gemini/config/` (skills, plugins, MCP servers, rules),
@@ -433,7 +444,6 @@ or sessions.
 | `~/.local/state/rtr/quota.json` | Limits and success/manual-clear watermarks |
 | `~/.local/state/rtr/fork-origins.json` | Exact inherited-byte boundaries for copied sessions |
 | `~/.local/state/rtr/usage.jsonl` | Launch history and exit codes |
-| `~/.local/state/rtr/verified-builds.json` | AGY executables already checked for the isolation switches |
 
 Set `RTR_CONFIG_DIR` and `RTR_STATE_DIR` to override the two base directories.
 

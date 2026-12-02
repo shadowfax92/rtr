@@ -1,63 +1,87 @@
-//! Refuses isolated launches on native builds rtr has no evidence for.
+//! Refuses isolated launches on native builds rtr has not verified.
 //!
-//! AGY is isolated through undocumented switches. A build that dropped the
-//! credential switch would accept the launch and silently use the keyring
-//! sign-in shared by every AGY run, so before any isolated launch the exact
-//! file rtr will execute must contain every marker its spec lists. rtr only
-//! reads that file, never runs it to check, and fails closed: anything it
-//! cannot find or read is refused with a pointer to `rtr bypass`. Details are
-//! in docs/design.md.
+//! AGY is isolated through undocumented switches. A build that changed or
+//! dropped them could accept the launch and silently use the keyring sign-in
+//! shared by every AGY run. So before every isolated launch, rtr hashes the
+//! exact file it is about to execute and requires that SHA-256 to match a
+//! build whose behaviour was checked in a sandbox (`verified_builds` in the
+//! tool's spec). There is no cache: nothing is remembered, so nothing can go
+//! stale. rtr never runs the file to check it and fails closed: anything it
+//! cannot find, read, or match is refused with a pointer to `rtr bypass`.
+//!
+//! The same canonical path is hashed and then executed, but its contents could
+//! be replaced in the milliseconds between (for example by an AGY self-update).
+//! macOS has no `fexecve` to close that window; anyone who can write that file
+//! already controls the user's agy, and the next launch is refused.
 
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::io::Read;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Result};
-use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::config::Tool;
-use crate::paths::Paths;
-use crate::tool_specs::{NativeHome, ToolSpec};
+use crate::tool_specs::{NativeHome, ToolSpec, VerifiedBuild};
 
-/// What makes two paths the same build: replacing or updating the executable
-/// changes at least one of these, which invalidates a remembered verdict.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-struct BuildIdentity {
-    path: PathBuf,
-    len: u64,
-    modified_secs: i64,
-    modified_nanos: i64,
-    inode: u64,
-    device: u64,
-    /// The markers the verdict covers; a newer RTR with more markers rescans.
-    markers: Vec<String>,
-}
-
-/// The `verified-builds.json` schema: the last accepted build per tool name.
-#[derive(Debug, Default, Serialize, Deserialize)]
-struct Verified {
-    builds: std::collections::BTreeMap<String, BuildIdentity>,
-}
-
-fn store_path(paths: &Paths) -> PathBuf {
-    paths.state_file().with_file_name("verified-builds.json")
-}
-
-/// Confirm the configured executable supports this tool's isolation switches
-/// and return the canonical file the child must be started from.
+/// Confirm the configured executable is a verified build and return the
+/// canonical file the child must be started from.
 ///
 /// Tools selected through documented variables need no evidence and return
 /// `None`, so they keep spawning by name. For other tools the returned path is
 /// what gets executed: resolving here and spawning by name could let the cwd,
-/// `PATH`, or a retargeted symlink start a different file than the one scanned.
+/// `PATH`, or a retargeted symlink start a different file than the one hashed.
 pub(crate) fn verify_isolation_support(
-    paths: &Paths,
     spec: &ToolSpec,
     tool: &Tool,
     profile_name: &str,
 ) -> Result<Option<PathBuf>> {
-    let NativeHome::RelativeFlag { build_markers, .. } = spec.native_home else {
+    let NativeHome::RelativeFlag {
+        verified_builds, ..
+    } = spec.native_home
+    else {
         return Ok(None);
     };
+    #[allow(unused_mut)]
+    let mut extra = Vec::new();
+    #[cfg(all(feature = "fixture-builds", not(test)))]
+    extra.extend(fixture_digest());
+    #[cfg(test)]
+    extra.extend(test_support::accepted_digests());
+    verify_against(spec, tool, profile_name, verified_builds, &extra).map(Some)
+}
+
+// Release-profile builds can pick up the feature through the self
+// dev-dependency (`cargo test --release`, `--all-targets`, `--all-features`).
+// Refuse to compile them so the hook can never reach a release binary.
+#[cfg(all(feature = "fixture-builds", not(debug_assertions)))]
+compile_error!(
+    "the `fixture-builds` feature is for debug test builds only and must never be in a release binary: it lets RTR_FIXTURE_BUILD_SHA256 approve any executable"
+);
+
+/// Test-only: one extra accepted digest, read from `RTR_FIXTURE_BUILD_SHA256`.
+///
+/// The `fixture-builds` feature exists so integration tests can name a stub
+/// executable as a verified build. Cargo enables it for test builds through
+/// rtr's self dev-dependency. A shipped binary must never be built with it:
+/// the variable would let anyone approve any executable. Unit tests never read
+/// it; they accept only what they register through `test_support`.
+#[cfg(all(feature = "fixture-builds", not(test)))]
+fn fixture_digest() -> Option<String> {
+    std::env::var("RTR_FIXTURE_BUILD_SHA256")
+        .ok()
+        .filter(|digest| !digest.is_empty())
+}
+
+/// The guard's decision with the allowed digests passed in, so unit tests can
+/// exercise it without touching the process environment.
+fn verify_against(
+    spec: &ToolSpec,
+    tool: &Tool,
+    profile_name: &str,
+    verified_builds: &[VerifiedBuild],
+    extra_digests: &[String],
+) -> Result<PathBuf> {
     let bypass = crate::profiles::bypass_command(spec.name, profile_name);
     let program = tool.command.first().map(String::as_str).unwrap_or_default();
     let Some(executable) = resolve(program) else {
@@ -69,35 +93,37 @@ pub(crate) fn verify_isolation_support(
             spec.name,
         );
     };
-    let refuse = |problem: String| -> anyhow::Error {
-        anyhow::anyhow!(
-            "{} at {} is not a build rtr can isolate: {problem}. rtr will not start {}/{profile_name} isolated, because this build could ignore the profile and use the sign-in shared by every {} launch. To run {}'s default home on purpose: {bypass}",
+    let supported = verified_builds
+        .iter()
+        .map(|build| build.label)
+        .collect::<Vec<_>>()
+        .join(", ");
+    let consequence = format!(
+        "rtr will not start {}/{profile_name} isolated, because an unverified build could use the sign-in shared by every {} launch. To run {}'s default home on purpose: {bypass}",
+        spec.name, spec.name, spec.name
+    );
+    let Ok(digest) = sha256_file(&executable) else {
+        bail!(
+            "{} at {} cannot be read, so rtr cannot check that it is a verified build (supported: {supported}). {consequence}",
             spec.name,
             executable.display(),
-            spec.name,
-            spec.name,
-            spec.name,
-        )
+        );
     };
-    let identity = identify(&executable, build_markers)
-        .ok_or_else(|| refuse("its metadata cannot be read".into()))?;
-    let store = store_path(paths);
-    if remembered(&store, spec.name).is_some_and(|known| known == identity) {
-        return Ok(Some(executable));
+    let accepted = verified_builds.iter().any(|build| build.sha256 == digest)
+        || extra_digests.contains(&digest);
+    if !accepted {
+        bail!(
+            "{} at {} (sha256 {}) is not a verified build (supported: {supported}). {consequence}. To verify a new build, see docs/usage.md#agy-profiles.",
+            spec.name,
+            executable.display(),
+            &digest[..12],
+        );
     }
-    match scan(&executable, build_markers) {
-        Scan::Unreadable => return Err(refuse("it cannot be read".into())),
-        Scan::Missing(marker) => return Err(refuse(format!("it does not contain {marker:?}"))),
-        Scan::Complete => {}
-    }
-    // Remembering is an optimization: a failed write only costs another scan.
-    let _ = remember(paths, &store, spec.name, identity);
-    Ok(Some(executable))
+    Ok(executable)
 }
 
-/// Find the regular, executable file the child will run, following symlinks so
-/// an in-place update behind a stable link is still a new identity. Anything
-/// else (not found, `PATH` unset, a directory, a FIFO) is `None`.
+/// Find the regular, executable file the child will run, following symlinks.
+/// Anything else (not found, `PATH` unset, a directory, a FIFO) is `None`.
 fn resolve(program: &str) -> Option<PathBuf> {
     if program.is_empty() {
         return None;
@@ -121,69 +147,43 @@ fn is_executable_file(path: &Path) -> bool {
         .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
 }
 
-fn identify(executable: &Path, markers: &[&str]) -> Option<BuildIdentity> {
-    let metadata = std::fs::metadata(executable).ok()?;
-    Some(BuildIdentity {
-        path: executable.to_path_buf(),
-        len: metadata.len(),
-        modified_secs: metadata.mtime(),
-        modified_nanos: metadata.mtime_nsec(),
-        inode: metadata.ino(),
-        device: metadata.dev(),
-        markers: markers.iter().map(|marker| marker.to_string()).collect(),
-    })
-}
-
-enum Scan<'a> {
-    Complete,
-    Missing(&'a str),
-    Unreadable,
-}
-
-fn scan<'a>(executable: &Path, markers: &[&'a str]) -> Scan<'a> {
-    let Ok(file) = std::fs::File::open(executable) else {
-        return Scan::Unreadable;
-    };
-    // SAFETY: the mapping is read-only and private to this short scan. A
-    // concurrent in-place rewrite could change the bytes seen, but it would
-    // also change the identity recorded before the scan, so a stale verdict is
-    // never matched afterwards.
-    let Ok(bytes) = (unsafe { memmap2::Mmap::map(&file) }) else {
-        return Scan::Unreadable;
-    };
-    match markers
-        .iter()
-        .copied()
-        .find(|marker| memchr::memmem::find(&bytes, marker.as_bytes()).is_none())
-    {
-        Some(marker) => Scan::Missing(marker),
-        None => Scan::Complete,
+/// Lowercase hex SHA-256 of the whole file, streamed in large reads.
+fn sha256_file(path: &Path) -> std::io::Result<String> {
+    let mut file = std::fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0; 1 << 20];
+    loop {
+        let read = match file.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(read) => read,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        };
+        hasher.update(&buffer[..read]);
     }
+    Ok(hex(&hasher.finalize()))
 }
 
-fn remembered(store: &Path, tool: &str) -> Option<BuildIdentity> {
-    let bytes = std::fs::read(store).ok()?;
-    let mut verified: Verified = serde_json::from_slice(&bytes).ok()?;
-    verified.builds.remove(tool)
-}
-
-fn remember(paths: &Paths, store: &Path, tool: &str, identity: BuildIdentity) -> Result<()> {
-    crate::paths::create_private_dir_all(&paths.state_dir)?;
-    crate::file_lock::with_exclusive_lock(&crate::file_lock::lock_path(store), || {
-        let mut verified: Verified = std::fs::read(store)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default();
-        verified.builds.insert(tool.to_string(), identity);
-        crate::file_lock::write_private_atomic(store, &serde_json::to_string(&verified)?)
-    })
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 /// Fixtures shared by every unit test that needs an AGY build the guard accepts.
 #[cfg(test)]
 pub(crate) mod test_support {
+    use std::cell::RefCell;
     use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
+
+    thread_local! {
+        /// Digests accepted for the current test thread only, so concurrent
+        /// tests never see each other's stubs and no process state changes.
+        static ACCEPTED: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    }
+
+    pub(crate) fn accepted_digests() -> Vec<String> {
+        ACCEPTED.with(|accepted| accepted.borrow().clone())
+    }
 
     /// Write an executable script at `path` with `contents`.
     pub(crate) fn executable(path: &Path, contents: &str) {
@@ -191,29 +191,19 @@ pub(crate) mod test_support {
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
 
-    /// Write a stand-in `agy` whose text carries every build marker, so the
-    /// guard accepts it without anything being executed.
-    pub(crate) fn marked_agy_stub(path: &Path) {
-        let markers = crate::tool_specs::AGY_BUILD_MARKERS
-            .iter()
-            .map(|marker| format!("# {marker}\n"))
-            .collect::<String>();
-        executable(path, &format!("#!/bin/sh\n{markers}"));
+    /// Write a stand-in `agy` and accept its exact content for this thread.
+    pub(crate) fn accepted_agy_stub(path: &Path) {
+        executable(path, "#!/bin/sh\nexit 0\n");
+        let digest = super::sha256_file(path).unwrap();
+        ACCEPTED.with(|accepted| accepted.borrow_mut().push(digest));
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::test_support::{executable, marked_agy_stub};
+    use super::test_support::executable;
     use super::*;
     use crate::tool_specs;
-
-    fn test_paths(root: &Path) -> Paths {
-        Paths {
-            config_dir: root.join("config"),
-            state_dir: root.join("state"),
-        }
-    }
 
     fn tool(command: &Path) -> Tool {
         Tool {
@@ -225,8 +215,17 @@ mod tests {
         }
     }
 
-    fn verify(paths: &Paths, command: &Path) -> Result<Option<PathBuf>> {
-        verify_isolation_support(paths, &tool_specs::AGY, &tool(command), "work")
+    const LABEL: &str = "Fixture 1.0 (test)";
+
+    /// Run the guard with `digest` as the only verified AGY build.
+    fn verify(command: &Path, digest: &str) -> Result<PathBuf> {
+        // `VerifiedBuild` holds static strings, as the compiled-in list does.
+        let digest: &'static str = Box::leak(digest.to_string().into_boxed_str());
+        let builds = [VerifiedBuild {
+            sha256: digest,
+            label: LABEL,
+        }];
+        verify_against(&tool_specs::AGY, &tool(command), "work", &builds, &[])
     }
 
     fn set_mode(path: &Path, mode: u32) {
@@ -234,75 +233,64 @@ mod tests {
     }
 
     #[test]
-    fn verified_builds_are_remembered_until_the_executable_changes() {
+    fn digest_is_lowercase_hex_sha256_of_the_whole_file() {
         let temp = tempfile::tempdir().unwrap();
-        let paths = test_paths(temp.path());
-        let agy = temp.path().join("agy");
-        marked_agy_stub(&agy);
-
-        let canonical = agy.canonicalize().unwrap();
-        assert_eq!(verify(&paths, &agy).unwrap(), Some(canonical.clone()));
-        let store = store_path(&paths);
-        let known = remembered(&store, "agy").unwrap();
-        assert_eq!(known.path, canonical);
+        let file = temp.path().join("abc");
+        std::fs::write(&file, "abc").unwrap();
         assert_eq!(
-            std::fs::metadata(&store).unwrap().permissions().mode() & 0o777,
-            0o600
+            sha256_file(&file).unwrap(),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
-
-        // A remembered verdict is honoured without reopening the file: an
-        // execute-only build would fail a rescan, yet the check still passes.
-        set_mode(&agy, 0o111);
-        assert_eq!(verify(&paths, &agy).unwrap(), Some(canonical));
-        set_mode(&agy, 0o755);
-
-        // A replaced executable is a new identity: the remembered verdict must
-        // not carry over to a build that lost one of the switches.
-        std::fs::remove_file(&agy).unwrap();
-        executable(
-            &agy,
-            "#!/bin/sh\n# AGY_CLI_FORCE_FILE_TOKEN_STORAGE\n# invalid --app_data_dir %q\n",
-        );
-        let error = verify(&paths, &agy).unwrap_err().to_string();
-        assert!(
-            error.contains("Using file-based token storage because %s is set"),
-            "{error}"
-        );
-        assert!(error.contains("rtr bypass agy work"), "{error}");
-        assert_eq!(remembered(&store, "agy").unwrap(), known);
     }
 
     #[test]
-    fn executables_without_every_marker_or_unreadable_ones_are_refused() {
+    fn only_the_exact_verified_content_is_accepted() {
         let temp = tempfile::tempdir().unwrap();
-        let paths = test_paths(temp.path());
-        let wrapper = temp.path().join("wrapper");
-        executable(&wrapper, "#!/bin/sh\nexec agy \"$@\"\n");
-        assert!(verify(&paths, &wrapper).is_err());
-        let empty = temp.path().join("empty");
-        executable(&empty, "");
-        assert!(verify(&paths, &empty).is_err());
+        let agy = temp.path().join("agy");
+        executable(&agy, "#!/bin/sh\nexit 0\n");
+        let digest = sha256_file(&agy).unwrap();
 
-        // Execute-only with no remembered verdict: the scan cannot read it.
-        let sealed = temp.path().join("sealed");
-        marked_agy_stub(&sealed);
-        set_mode(&sealed, 0o111);
-        let error = verify(&paths, &sealed).unwrap_err().to_string();
-        assert!(error.contains("cannot be read"), "{error}");
-        assert!(!store_path(&paths).exists());
+        assert_eq!(verify(&agy, &digest).unwrap(), agy.canonicalize().unwrap());
 
-        // Tools selected through documented variables are never scanned and
-        // keep spawning by name.
-        assert_eq!(
-            verify_isolation_support(&paths, &tool_specs::CODEX, &tool(&wrapper), "work").unwrap(),
-            None
+        // One flipped byte is a different build.
+        let mut bytes = std::fs::read(&agy).unwrap();
+        *bytes.last_mut().unwrap() ^= 1;
+        std::fs::write(&agy, bytes).unwrap();
+        let changed = sha256_file(&agy).unwrap();
+        let error = verify(&agy, &digest).unwrap_err().to_string();
+        assert!(error.contains("is not a verified build"), "{error}");
+        assert!(
+            error.contains(&format!("(sha256 {})", &changed[..12])),
+            "{error}"
         );
+        assert!(error.contains(&format!("supported: {LABEL}")), "{error}");
+        assert!(error.contains("rtr bypass agy work"), "{error}");
+        assert!(error.contains("docs/usage.md#agy-profiles"), "{error}");
+
+        // Digests supplied outside the spec (the fixture hook) also match.
+        let builds = [VerifiedBuild {
+            sha256: "0000000000000000000000000000000000000000000000000000000000000000",
+            label: LABEL,
+        }];
+        verify_against(&tool_specs::AGY, &tool(&agy), "work", &builds, &[changed]).unwrap();
+    }
+
+    #[test]
+    fn unreadable_executables_are_refused() {
+        let temp = tempfile::tempdir().unwrap();
+        let sealed = temp.path().join("sealed");
+        executable(&sealed, "#!/bin/sh\n");
+        let digest = sha256_file(&sealed).unwrap();
+        set_mode(&sealed, 0o111);
+        let error = verify(&sealed, &digest).unwrap_err().to_string();
+        set_mode(&sealed, 0o755);
+        assert!(error.contains("cannot be read"), "{error}");
+        assert!(error.contains("rtr bypass agy work"), "{error}");
     }
 
     #[test]
     fn commands_that_do_not_resolve_to_an_executable_file_are_refused() {
         let temp = tempfile::tempdir().unwrap();
-        let paths = test_paths(temp.path());
         let not_executable = temp.path().join("plain");
         std::fs::write(&not_executable, "").unwrap();
         let fifo = temp.path().join("fifo");
@@ -315,7 +303,7 @@ mod tests {
             not_executable,
             fifo,
         ] {
-            let error = verify(&paths, &command).unwrap_err().to_string();
+            let error = verify(&command, &"0".repeat(64)).unwrap_err().to_string();
             assert!(
                 error.contains("does not resolve to an executable file"),
                 "{command:?}: {error}"
@@ -326,8 +314,20 @@ mod tests {
             command: vec![],
             ..tool(temp.path())
         };
-        assert!(
-            verify_isolation_support(&paths, &tool_specs::AGY, &empty_command, "work").is_err()
+        assert!(verify_against(&tool_specs::AGY, &empty_command, "work", &[], &[]).is_err());
+    }
+
+    #[test]
+    fn env_selected_tools_are_never_resolved_or_hashed() {
+        // A command that does not exist would be refused for AGY.
+        let missing = Path::new("/nonexistent/rtr-test/codex");
+        assert_eq!(
+            verify_isolation_support(&tool_specs::CODEX, &tool(missing), "work").unwrap(),
+            None
+        );
+        assert_eq!(
+            verify_isolation_support(&tool_specs::CLAUDE, &tool(missing), "work").unwrap(),
+            None
         );
     }
 }

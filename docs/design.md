@@ -197,8 +197,9 @@ the secure keyring. `agy --help` documents `--model`, `--effort`, `--mode`,
 `-p/--print <prompt>`. Nothing documented relocates AGY's state or selects an
 account.
 
-**Verified by rtr on AGY 1.5.22**, by probing the binary in a sandbox with a
-throwaway `HOME` and no outside network:
+**Verified by rtr on AGY 1.5.22 (macOS arm64)**, by probing that exact binary
+in a sandbox with a throwaway `HOME` and no outside network. These facts apply
+to the listed build only:
 
 - `--app_data_dir=<relative path>` is a defined flag. It moves the whole app-data
   directory (settings, conversations, history, logs) to `~/.gemini/<path>`.
@@ -214,17 +215,31 @@ throwaway `HOME` and no outside network:
 
 Both switches are undocumented: absent from `agy --help`, the public docs, and
 the changelog. If a later build drops the flag, AGY exits 2 before starting. If
-it drops the variable, AGY would silently return to the shared keychain sign-in,
-so `native_guard` refuses an isolated launch unless the file named first in
-`command` resolves to an executable regular file containing three literal
-strings: the variable name, the log line above, and the flag's validation
-message. rtr spawns that exact file, so it cannot be swapped between check and
-launch. After a sign-in run, a missing token file produces a warning.
+it drops the variable, AGY would silently return to the shared keychain sign-in.
+So `native_guard` refuses an isolated launch unless the file named first in
+`command` resolves to an executable regular file whose SHA-256 is in
+`AGY_VERIFIED_BUILDS`. rtr spawns that exact file, so it cannot be swapped
+between check and launch. After a sign-in run, a missing token file produces a
+warning.
+
+The guard first scanned the executable for marker strings. That was replaced
+by an allowlist of digests: a string scan accepts any file containing the
+strings, including a script with them in comments, and a future AGY could keep
+the strings while changing what the switches do. Approval now rests on the
+exact executable whose behaviour was checked in a sandbox. Each new build must
+pass `scripts/verify-agy-build.sh` (isolated run, planted credential file, and a
+control run without the switches) before its digest is listed.
 
 **Not verified.** A live Google sign-in round trip in file mode (it needs a real
 account; the owner's first `rtr add agy <name>` is that test). Background
-services such as `agy remote-control` started from a profile. Any AGY version
-other than 1.5.22.
+services such as `agy remote-control` started from a profile. Any build not in
+`AGY_VERIFIED_BUILDS`, including other AGY versions and other platforms.
+
+**Limits of the guard.** The digest covers the `agy` executable, not helper
+programs AGY places in its app-data directory. rtr hashes and then executes the
+same canonical path, so a file replaced in the milliseconds between (for example
+by an AGY self-update) would run once; the next launch is refused. Anyone who
+can write that file already controls the user's `agy`.
 
 **Still shared across AGY profiles** under the same macOS login:
 `~/.gemini/config/` (skills, plugins, MCP servers, rules, projects); plugin and

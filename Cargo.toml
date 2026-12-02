@@ -26,6 +26,11 @@ crossterm = "0.29"
 uuid = { version = "1", features = ["v4"] }
 tempfile = "3"
 memmap2 = "0.9"
+sha2 = "0.11"
+
+[features]
+fixture-builds = []
 
 [dev-dependencies]
 vt100 = "0.16"
+rtr = { path = ".", features = ["fixture-builds"] }

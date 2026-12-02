@@ -26,17 +26,25 @@ pub enum NativeHome {
     /// credentials inside that home instead of machine-wide storage, and
     /// `credential_file` is where a completed sign-in then appears.
     ///
-    /// `build_markers` are literals the executable must contain before RTR will
-    /// launch it isolated. These switches are undocumented, so a build without
-    /// them could ignore the variables and silently use the machine-wide
-    /// sign-in; see `native_guard`.
+    /// The switches are undocumented, so only `verified_builds` are launched
+    /// isolated: another build could ignore them and silently use the
+    /// machine-wide sign-in. See `native_guard`.
     RelativeFlag {
         flag: &'static str,
         base: &'static [&'static str],
         env: &'static [(&'static str, &'static str)],
         credential_file: &'static str,
-        build_markers: &'static [&'static str],
+        verified_builds: &'static [VerifiedBuild],
     },
+}
+
+/// A native executable whose isolation behaviour was checked in a sandbox.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VerifiedBuild {
+    /// Lowercase hex SHA-256 of the whole executable file.
+    pub sha256: &'static str,
+    /// Human name for refusal messages, e.g. `AGY 1.5.22 (macOS arm64)`.
+    pub label: &'static str,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -107,10 +115,11 @@ pub const CODEX: ToolSpec = ToolSpec {
 
 /// The Antigravity CLI. AGY documents no home variable and keeps its Google
 /// sign-in in one OS keyring item shared by every launch. Two undocumented
-/// switches, verified against AGY 1.5.22, isolate a profile without touching
-/// `HOME`: `--app_data_dir` relocates its state and the variable below keeps
-/// the sign-in token in that directory. `~/.gemini/config` stays shared, so
-/// there is no skills refresh. See docs/design.md for the verified contract.
+/// switches isolate a profile without touching `HOME`: `--app_data_dir`
+/// relocates its state and the variable below keeps the sign-in token in that
+/// directory. Only the exact builds in [`AGY_VERIFIED_BUILDS`] are trusted to
+/// honour them. `~/.gemini/config` stays shared, so there is no skills
+/// refresh. See docs/design.md for the verified contract.
 pub const AGY: ToolSpec = ToolSpec {
     name: "agy",
     resume_args: &["-c"],
@@ -119,20 +128,19 @@ pub const AGY: ToolSpec = ToolSpec {
         base: &[".gemini"],
         env: &[("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "true")],
         credential_file: "antigravity-oauth-token",
-        build_markers: AGY_BUILD_MARKERS,
+        verified_builds: AGY_VERIFIED_BUILDS,
     },
     default_skills_source: &[],
     rebase_external_skill_symlinks: false,
 };
 
-/// Literals an AGY executable must contain before rtr launches it isolated:
-/// the storage variable, the log line reporting its effect, and the home
-/// flag's own validation message. See `native_guard`.
-pub const AGY_BUILD_MARKERS: &[&str] = &[
-    "AGY_CLI_FORCE_FILE_TOKEN_STORAGE",
-    "Using file-based token storage because %s is set",
-    "invalid --app_data_dir %q",
-];
+/// AGY executables rtr launches isolated, identified by content. An entry is
+/// added only after `scripts/verify-agy-build.sh` passes for that exact file;
+/// any other build, including an update, is refused until verified.
+pub const AGY_VERIFIED_BUILDS: &[VerifiedBuild] = &[VerifiedBuild {
+    sha256: "3c7890dbe3ecd9311ff89a0b68d82acc3438d4cdd1990e5c178b412e5ed0f90d",
+    label: "AGY 1.5.22 (macOS arm64)",
+}];
 
 pub const SPECS: &[ToolSpec] = &[CLAUDE, CODEX, AGY];
 
@@ -217,7 +225,7 @@ mod tests {
                 base: &[".gemini"],
                 env: &[("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "true")],
                 credential_file: "antigravity-oauth-token",
-                build_markers: AGY_BUILD_MARKERS,
+                verified_builds: AGY_VERIFIED_BUILDS,
             }
         );
         assert!(agy.default_skills_source.is_empty());
@@ -227,6 +235,22 @@ mod tests {
         );
         let error = get("curl").unwrap_err().to_string();
         assert!(error.contains("supported: claude, codex, agy"), "{error}");
+    }
+
+    #[test]
+    fn verified_builds_are_full_lowercase_sha256_digests_with_labels() {
+        assert!(!AGY_VERIFIED_BUILDS.is_empty());
+        for build in AGY_VERIFIED_BUILDS {
+            assert_eq!(build.sha256.len(), 64, "{build:?}");
+            assert!(
+                build
+                    .sha256
+                    .bytes()
+                    .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')),
+                "{build:?}"
+            );
+            assert!(!build.label.trim().is_empty(), "{build:?}");
+        }
     }
 
     #[test]

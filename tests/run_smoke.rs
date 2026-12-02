@@ -1864,9 +1864,9 @@ fn claude_queued_slash_input_is_searchable_with_a_clean_title_and_preview() {
 
 // AGY smoke tests. Every run goes through the real binary with temp
 // RTR_CONFIG_DIR, RTR_STATE_DIR, and HOME, and `command` names a shell stub
-// instead of `agy`. The stub carries the isolation guard's build markers as
-// comment lines (or omits them), so the guard's static scan is exercised
-// without any real AGY build being read or run.
+// instead of `agy`. Test builds of rtr enable the `fixture-builds` feature, so
+// a stub is accepted as a verified build only when RTR_FIXTURE_BUILD_SHA256
+// names its exact SHA-256. No real AGY build is ever read or run.
 
 /// Temp roots for one AGY scenario plus the file each stub run appends to.
 struct AgyHarness {
@@ -1875,6 +1875,8 @@ struct AgyHarness {
     paths: Paths,
     home: PathBuf,
     record: PathBuf,
+    /// Digest passed as RTR_FIXTURE_BUILD_SHA256; `None` removes the variable.
+    accepted: std::cell::RefCell<Option<String>>,
 }
 
 /// What one stub invocation observed.
@@ -1899,6 +1901,7 @@ impl AgyHarness {
         Self {
             paths: test_paths(&root),
             record: root.join("agy-runs.txt"),
+            accepted: Default::default(),
             home,
             root,
             _temp: temp,
@@ -1906,20 +1909,17 @@ impl AgyHarness {
     }
 
     /// Write an executable `agy` stand-in that records HOME, the storage
-    /// switch, and every argument, then runs `extra` shell text.
-    fn stub(&self, name: &str, with_markers: bool, extra: &str) -> PathBuf {
+    /// switch, and every argument, then runs `extra` shell text. With
+    /// `accept`, later rtr invocations name its digest as a verified build.
+    fn stub(&self, name: &str, accept: bool, extra: &str) -> PathBuf {
+        self.stub_with_header(name, accept, "", extra)
+    }
+
+    fn stub_with_header(&self, name: &str, accept: bool, header: &str, extra: &str) -> PathBuf {
         use std::os::unix::fs::PermissionsExt;
-        let markers = if with_markers {
-            rtr::tool_specs::AGY_BUILD_MARKERS
-                .iter()
-                .map(|marker| format!("# {marker}\n"))
-                .collect::<String>()
-        } else {
-            String::new()
-        };
         let record = self.record.display();
         let script = format!(
-            "#!/bin/sh\n{markers}\
+            "#!/bin/sh\n{header}\
              {{ printf 'HOME=%s\\n' \"$HOME\"; \
              printf 'FORCE=%s\\n' \"${{AGY_CLI_FORCE_FILE_TOKEN_STORAGE-unset}}\"; \
              for arg in \"$@\"; do printf 'ARG=%s\\n' \"$arg\"; done; \
@@ -1928,7 +1928,14 @@ impl AgyHarness {
         let path = self.root.join(name);
         std::fs::write(&path, script).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        if accept {
+            self.accept_digest(&sha256_file(&path));
+        }
         path
+    }
+
+    fn accept_digest(&self, digest: &str) {
+        *self.accepted.borrow_mut() = Some(digest.to_string());
     }
 
     fn configure(&self, stub: &Path, args: &[&str], profiles: &str) {
@@ -1978,7 +1985,11 @@ impl AgyHarness {
             .env("RTR_STATE_DIR", &self.paths.state_dir)
             .env("NO_COLOR", "1")
             .env_remove("AGY_CLI_FORCE_FILE_TOKEN_STORAGE")
+            .env_remove("RTR_FIXTURE_BUILD_SHA256")
             .stdin(std::process::Stdio::null());
+        if let Some(digest) = self.accepted.borrow().as_deref() {
+            command.env("RTR_FIXTURE_BUILD_SHA256", digest);
+        }
         adjust(&mut command).output().unwrap()
     }
 
@@ -2023,6 +2034,14 @@ impl AgyHarness {
         let resolved = lexical(&self.home.join(".gemini").join(relative));
         resolved.canonicalize().unwrap_or(resolved)
     }
+}
+
+fn sha256_file(path: &Path) -> String {
+    use sha2::Digest;
+    sha2::Sha256::digest(std::fs::read(path).unwrap())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
 fn lexical(path: &Path) -> PathBuf {
@@ -2142,26 +2161,76 @@ fn agy_rotation_alternates_profile_homes() {
     assert_eq!(homes, [h.real_home("a"), h.real_home("b")]);
 }
 
+/// Assert that rtr refused to start `agy/work` isolated and left no trace.
+fn assert_unverified_build_refused(h: &AgyHarness, output: &std::process::Output) {
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let stderr = text(&output.stderr);
+    assert!(stderr.contains("is not a verified build"), "{stderr}");
+    assert!(
+        stderr.contains("supported: AGY 1.5.22 (macOS arm64)"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("rtr bypass agy work"), "{stderr}");
+    assert!(h.runs().is_empty());
+    assert!(!h.paths.profile_home_dir("agy", "work").exists());
+    assert!(!h.paths.usage_file().exists());
+}
+
 #[test]
-fn agy_build_without_isolation_markers_is_refused_until_bypassed() {
+fn agy_build_carrying_the_old_marker_strings_is_still_refused() {
+    // Negative control: the strings a former guard looked for prove nothing.
+    let markers = "# AGY_CLI_FORCE_FILE_TOKEN_STORAGE\n\
+                   # Using file-based token storage because %s is set\n\
+                   # invalid --app_data_dir %q\n";
+    let h = AgyHarness::new();
+    let stub = h.stub_with_header("agy", false, markers, "");
+    h.configure(&stub, &[], "[tools.agy.profiles.work]\n");
+
+    assert_unverified_build_refused(&h, &h.rtr(&["agy", "-p", "work"]));
+
+    // The fixture hook naming some other digest does not approve it either.
+    h.accept_digest(&"0".repeat(64));
+    assert_unverified_build_refused(&h, &h.rtr(&["agy", "-p", "work"]));
+}
+
+#[test]
+fn agy_unverified_build_is_refused_until_bypassed() {
     let h = AgyHarness::new();
     let stub = h.stub("agy", false, "");
     h.configure(&stub, &[], "[tools.agy.profiles.work]\n");
 
-    let output = h.rtr(&["agy", "-p", "work"]);
-
-    assert_eq!(output.status.code(), Some(1), "{output:?}");
-    let stderr = text(&output.stderr);
-    assert!(stderr.contains("not a build rtr can isolate"), "{stderr}");
-    assert!(stderr.contains("rtr bypass agy work"), "{stderr}");
-    assert!(h.runs().is_empty());
-    assert!(!h.paths.profile_home_dir("agy", "work").exists());
+    assert_unverified_build_refused(&h, &h.rtr(&["agy", "-p", "work"]));
 
     assert!(h.rtr(&["bypass", "agy", "work"]).status.success());
     let output = h.rtr(&["agy", "-p", "work"]);
     assert!(output.status.success(), "{output:?}");
     assert_eq!(h.runs().len(), 1);
     assert!(h.runs()[0].args.is_empty());
+}
+
+#[test]
+fn agy_build_changed_after_acceptance_is_refused_on_the_next_launch() {
+    let h = AgyHarness::new();
+    let stub = h.stub("agy", true, "");
+    h.configure(&stub, &[], "[tools.agy.profiles.work]\n");
+    let output = h.rtr(&["agy", "-p", "work"]);
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(h.runs().len(), 1);
+
+    // Same path, new content: there is no remembered verdict to reuse.
+    let mut bytes = std::fs::read(&stub).unwrap();
+    bytes.extend_from_slice(b"# updated\n");
+    std::fs::write(&stub, bytes).unwrap();
+    let output = h.rtr(&["agy", "-p", "work"]);
+
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let stderr = text(&output.stderr);
+    assert!(stderr.contains("is not a verified build"), "{stderr}");
+    assert!(
+        stderr.contains(&format!("(sha256 {})", &sha256_file(&stub)[..12])),
+        "{stderr}"
+    );
+    assert_eq!(h.runs().len(), 1);
 }
 
 #[test]
@@ -2255,7 +2324,7 @@ fn agy_add_on_a_refused_build_leaves_config_unchanged() {
     let output = h.rtr(&["add", "agy", "work"]);
 
     assert_eq!(output.status.code(), Some(1), "{output:?}");
-    assert!(text(&output.stderr).contains("not a build rtr can isolate"));
+    assert!(text(&output.stderr).contains("is not a verified build"));
     assert_eq!(std::fs::read(h.paths.config_file()).unwrap(), before);
     assert!(!h.paths.profile_home_dir("agy", "work").exists());
     assert!(h.runs().is_empty());
@@ -2379,4 +2448,28 @@ fn agy_profile_may_follow_native_flags_and_print_follows_the_delimiter() {
     assert_eq!(runs[0].args[1..], ["--model", "m"]);
     assert_eq!(h.resolve_app_data_dir(&runs[1].args[0]), home);
     assert_eq!(runs[1].args[1..], ["-p", "prompt"]);
+}
+
+#[test]
+fn agy_symlinked_command_runs_the_hashed_target_not_the_link() {
+    let h = AgyHarness::new();
+    let script_path = h.root.join("script-path.txt");
+    // The kernel hands a `#!` script the path it executed as `$0`.
+    let stub = h.stub(
+        "agy",
+        true,
+        &format!("printf '%s' \"$0\" > '{}'", script_path.display()),
+    );
+    let link = h.root.join("agy-link");
+    std::os::unix::fs::symlink(&stub, &link).unwrap();
+    h.configure(&link, &[], "[tools.agy.profiles.work]\n");
+
+    let output = h.rtr(&["agy", "-p", "work"]);
+
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(h.runs().len(), 1);
+    assert_eq!(
+        std::fs::read_to_string(&script_path).unwrap(),
+        stub.canonicalize().unwrap().display().to_string()
+    );
 }

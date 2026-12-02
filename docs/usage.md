@@ -604,6 +604,23 @@ undocumented: they are absent from `agy --help`, the
 [CLI reference](https://antigravity.google/docs/cli/reference.md), and the
 changelog, and an AGY update could change them.
 
+### Supported builds
+
+Isolated AGY profiles work only with a build in rtr's built-in list of verified
+builds (`AGY_VERIFIED_BUILDS` in `src/tool_specs.rs`). The list has one entry
+today:
+
+| Build | SHA-256 |
+|---|---|
+| AGY 1.5.22 (macOS arm64) | `3c7890dbe3ecd9311ff89a0b68d82acc3438d4cdd1990e5c178b412e5ed0f90d` |
+
+Any other executable is refused before anything is created or started: another
+AGY version, another platform's build, a wrapper script, or a modified file.
+After AGY updates itself, isolated launches are refused until the new build is
+verified ([Verify a new AGY build](#verify-a-new-agy-build)) and added to the
+list. Until then, `rtr bypass agy <name>` runs normal AGY with its default home
+and keychain sign-in, and the profile's own sign-in file is not used.
+
 ### How rtr isolates a profile
 
 rtr starts:
@@ -634,40 +651,27 @@ nothing in `command` can stop AGY from parsing it.
 ### Build guard
 
 A build that silently ignored the variable would use the shared keyring sign-in
-without any visible change. So before any isolated AGY launch, including
-`add` and `fix`, rtr checks that the file named first in
-`[tools.agy].command` contains three literal strings: the variable name, the log
-line that reports its effect, and the flag's validation message.
+without any visible change. So on every isolated AGY launch, including `add`
+and `fix`, rtr resolves the file named first in `[tools.agy].command`, computes
+its SHA-256, and requires the digest to equal a [supported build](#supported-builds).
+rtr reads the file and never runs it. There is no cached verdict or state file:
+the file is hashed on each isolated launch, which took about 0.1 seconds for
+the roughly 230 MB AGY 1.5.22 executable on an Apple silicon Mac with the file
+already cached.
 
-- `AGY_CLI_FORCE_FILE_TOKEN_STORAGE`
-- `Using file-based token storage because %s is set`
-- `invalid --app_data_dir %q`
-
-rtr reads the file and never runs it. The verdict is remembered per file
-identity (path, size, modification time, inode, device, and the marker list) in
-`$RTR_STATE_DIR/verified-builds.json`, so each build is scanned once and an
-AGY update is scanned again.
-
-rtr then starts the child from the exact file it verified (`argv[0]` stays the
+rtr then starts the child from the exact file it hashed (`argv[0]` stays the
 configured name), so `PATH`, the working directory, or a retargeted symlink
 cannot swap the executable between the check and the launch.
 
-Put the real `agy` executable first in `command`. rtr checks only that file, so
-a wrapper script is refused because it does not contain the strings. A file
-without the strings, or an unreadable one, is refused before anything is
-created or started (one line, wrapped here):
-
-```text
-agy at /path/to/agy is not a build rtr can isolate: it does not contain "…".
-rtr will not start agy/work isolated, because this build could ignore the
-profile and use the sign-in shared by every agy launch. To run agy's default
-home on purpose: rtr bypass agy work
-```
-
-rtr also fails closed when it cannot resolve `command[0]` to an executable
-regular file: not found, `PATH` unset, a directory, or a FIFO. That is refused
-with the same pointer to `rtr bypass agy <name>`. When `rtr add agy <name>` is
-refused, `config.toml` is left unchanged.
+Put the real `agy` executable first in `command`; a wrapper script has a
+different digest and is refused. rtr also fails closed when it cannot resolve
+`command[0]` to an executable regular file: not found, `PATH` unset, a
+directory, or a FIFO, or when the file cannot be read. Every refusal happens
+before anything is created or started and gives the `rtr bypass agy <name>`
+command. For a build that is not on the list, the message names the
+executable's path and the first 12 hex characters of its digest, lists the
+supported builds, and points to this section. When `rtr add agy <name>` is refused, `config.toml`
+is left unchanged.
 
 AGY lets the last `--app_data_dir` win, so on an isolated launch rtr refuses
 `--app_data_dir` (or `-app_data_dir`) anywhere in `command[1..]` or the
@@ -678,6 +682,40 @@ After the sign-in run of `rtr add agy` and `rtr fix agy`, rtr warns if
 API-key sign-in never writes the file, and an old file can remain from an
 earlier sign-in. If you signed in with Google and see the warning, check
 `agy --version` before relying on the profile.
+
+### Verify a new AGY build
+
+A build becomes supported only after it passes the verification script and its
+digest is added to `AGY_VERIFIED_BUILDS`:
+
+```bash
+scripts/verify-agy-build.sh                  # agy on PATH
+scripts/verify-agy-build.sh /path/to/agy
+```
+
+The script needs macOS `sandbox-exec`. It copies the executable into a scratch
+directory and hashes and runs only that copy, so the printed digest is the file
+that was exercised. The copy runs only inside a sandbox with a throwaway `HOME`:
+no IP network beyond loopback, no keychain tool or security services, no
+`launchctl`, and no writes under your real home. It makes three runs:
+
+| Run | AGY must |
+|---|---|
+| Isolated (`--app_data_dir` and the variable) | log the given directory as its app data dir, report forced file token storage, make no keyring attempt, write its state there, create no default app dir, and ask for authentication |
+| Credential file | fail to parse a planted `antigravity-oauth-token` in that directory (so that file is what it reads), make no keyring attempt, and leave the file in place |
+| Control (no switches) | use the default app dir, not force file storage, and attempt the keyring, which shows the checks can tell the difference |
+
+On success it prints the `VerifiedBuild { sha256, label }` entry to add to
+`AGY_VERIFIED_BUILDS` in `src/tool_specs.rs`; then rebuild and reinstall rtr
+(`make install`). On any failure it says the build is not verified and exits 1;
+keep using `rtr bypass` for that build. It ends every process it started and
+checks that none is left.
+
+The script never signs in, so what AGY does with a real token stays unverified.
+The digest covers the `agy` executable only. Helper programs AGY places in its
+app-data directory (`bin/agentapi`, `bin/webm_encoder` in 1.5.22) are outside
+it; in an isolated profile the verified executable creates them inside the
+profile home.
 
 ### Bypass
 
@@ -899,7 +937,6 @@ child; bypassed launches remove it. `HOME` is never changed.
 | `~/.local/state/rtr/state.toml` | Equal-rotation cursors and weighted scheduling progress |
 | `~/.local/state/rtr/usage.jsonl` | Per-launch tool, profile, timestamp, exit code, and bypass marker when active |
 | `~/.local/state/rtr/homes/agy/<profile>/antigravity-oauth-token` | AGY's Google sign-in token, written and read by AGY only |
-| `~/.local/state/rtr/verified-builds.json` | AGY executables that passed the build guard, keyed by file identity |
 
 ## Errors
 
@@ -913,9 +950,10 @@ child; bypassed launches remove it. `HOME` is never changed.
 - Child spawn failures name the configured executable and record an event with
   no exit code.
 - An AGY `command[0]` that cannot be resolved to an executable regular file, or
-  that lacks the three isolation strings (a wrapper script does), is refused
-  before an isolated launch with a pointer to `rtr bypass agy <name>`. A refused
-  `rtr add agy` leaves `config.toml` unchanged.
+  whose SHA-256 is not a supported build (including a wrapper script, another
+  AGY version, or a modified file), is refused before an isolated launch with a
+  pointer to `rtr bypass agy <name>`. A refused `rtr add agy` leaves
+  `config.toml` unchanged.
 - `--app_data_dir` in `command[1..]` or the arguments of an isolated AGY launch
   is refused, including after `--`.
 - A profile home that resolves to `~/.gemini` itself is refused.
