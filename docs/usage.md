@@ -599,8 +599,10 @@ it added before `rtr add agy <name>`, for example with `rtr config edit`:
 command = ["agy"]
 ```
 
-Profile isolation was verified on AGY 1.5.22 and 1.5.23 for macOS arm64. The
-switches rtr uses are undocumented and absent from `agy --help`, the
+Sandbox probes on AGY 1.5.22 and 1.5.23 for macOS arm64 confirmed alternate
+app-data placement and reading the Google sign-in token file in forced file
+mode. The other AGY behavior described below was verified on 1.5.22.
+The switches rtr uses are undocumented and absent from `agy --help`, the
 [CLI reference](https://antigravity.google/docs/cli/reference.md), and the
 changelog, and an AGY update could change them.
 

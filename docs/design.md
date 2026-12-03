@@ -198,8 +198,8 @@ the secure keyring. `agy --help` documents `--model`, `--effort`, `--mode`,
 account.
 
 **Verified by rtr on AGY 1.5.22 (macOS arm64)**, by probing that exact binary
-in a sandbox with a throwaway `HOME` and no outside network. These facts apply
-to the listed build only:
+in a sandbox with a throwaway `HOME` and no outside network. The full set of
+checks below applies to 1.5.22:
 
 - `--app_data_dir=<relative path>` is a defined flag. It moves the whole app-data
   directory (settings, conversations, history, logs) to `~/.gemini/<path>`.
@@ -213,10 +213,11 @@ to the listed build only:
 - AGY parses Go-style flags: `-model` equals `--model`, `=` and spaced values
   both work, and parse errors exit 2 before starting.
 
-**Also verified on AGY 1.5.23 (macOS arm64).** The sandbox probes confirmed
-alternate app-data placement and forced file token storage, including reading
-a synthetic token from the alternate directory. A control run with neither
-switch selected the default directory and attempted Keychain access.
+**Also verified on AGY 1.5.23 (macOS arm64).** In the sandbox, AGY used the
+alternate app-data directory and read a synthetic Google sign-in token file
+from it in forced file mode. The plain control selected the default directory
+and tried to load its Google sign-in token from Keychain. The separate plugin
+credential-store probe appeared in all runs.
 
 Both switches are undocumented: absent from `agy --help`, the public docs, and
 the changelog. If a later build drops the flag, AGY exits 2 before starting. If
