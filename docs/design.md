@@ -213,6 +213,11 @@ to the listed build only:
 - AGY parses Go-style flags: `-model` equals `--model`, `=` and spaced values
   both work, and parse errors exit 2 before starting.
 
+**Also verified on AGY 1.5.23 (macOS arm64).** The sandbox probes confirmed
+alternate app-data placement and forced file token storage, including reading
+a synthetic token from the alternate directory. A control run with neither
+switch selected the default directory and attempted Keychain access.
+
 Both switches are undocumented: absent from `agy --help`, the public docs, and
 the changelog. If a later build drops the flag, AGY exits 2 before starting. If
 it drops the variable, AGY would silently return to the shared keychain sign-in.

@@ -599,20 +599,20 @@ it added before `rtr add agy <name>`, for example with `rtr config edit`:
 command = ["agy"]
 ```
 
-Everything below was verified on AGY 1.5.22. The switches rtr uses are
-undocumented: they are absent from `agy --help`, the
+Profile isolation was verified on AGY 1.5.22 and 1.5.23 for macOS arm64. The
+switches rtr uses are undocumented and absent from `agy --help`, the
 [CLI reference](https://antigravity.google/docs/cli/reference.md), and the
 changelog, and an AGY update could change them.
 
 ### Supported builds
 
 Isolated AGY profiles work only with a build in rtr's built-in list of verified
-builds (`AGY_VERIFIED_BUILDS` in `src/tool_specs.rs`). The list has one entry
-today:
+builds (`AGY_VERIFIED_BUILDS` in `src/tool_specs.rs`).
 
 | Build | SHA-256 |
 |---|---|
 | AGY 1.5.22 (macOS arm64) | `3c7890dbe3ecd9311ff89a0b68d82acc3438d4cdd1990e5c178b412e5ed0f90d` |
+| AGY 1.5.23 (macOS arm64) | `11b89f933b5657a42eb487f3ba20ede6520441989d89776a4a30a41ceb4b7744` |
 
 Any other executable is refused before anything is created or started: another
 AGY version, another platform's build, a wrapper script, or a modified file.

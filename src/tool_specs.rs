@@ -137,10 +137,16 @@ pub const AGY: ToolSpec = ToolSpec {
 /// AGY executables rtr launches isolated, identified by content. An entry is
 /// added only after `scripts/verify-agy-build.sh` passes for that exact file;
 /// any other build, including an update, is refused until verified.
-pub const AGY_VERIFIED_BUILDS: &[VerifiedBuild] = &[VerifiedBuild {
-    sha256: "3c7890dbe3ecd9311ff89a0b68d82acc3438d4cdd1990e5c178b412e5ed0f90d",
-    label: "AGY 1.5.22 (macOS arm64)",
-}];
+pub const AGY_VERIFIED_BUILDS: &[VerifiedBuild] = &[
+    VerifiedBuild {
+        sha256: "3c7890dbe3ecd9311ff89a0b68d82acc3438d4cdd1990e5c178b412e5ed0f90d",
+        label: "AGY 1.5.22 (macOS arm64)",
+    },
+    VerifiedBuild {
+        sha256: "11b89f933b5657a42eb487f3ba20ede6520441989d89776a4a30a41ceb4b7744",
+        label: "AGY 1.5.23 (macOS arm64)",
+    },
+];
 
 pub const SPECS: &[ToolSpec] = &[CLAUDE, CODEX, AGY];
 
