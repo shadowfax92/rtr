@@ -370,10 +370,11 @@ and Codex. Sign in once per profile with `rtr add agy <name>`, then use
 before `rtr add agy <name>`; only `rtr init` writes it for new configs. This relies on two AGY
 switches that are undocumented: they are absent from `agy --help`, the
 [CLI reference](https://antigravity.google/docs/cli/reference.md), and the
-changelog. rtr verified them on AGY 1.5.22, and an AGY update could change them.
+changelog. rtr verified the profile isolation switches on AGY 1.5.22 and 1.5.23,
+and an AGY update could change them.
 
 **Supported builds.** Isolated AGY profiles work only with a build in rtr's
-built-in list of verified builds. Today that is one build: AGY 1.5.22 for macOS
+built-in list of verified builds, which covers AGY 1.5.22 and 1.5.23 for macOS
 arm64. Any other executable is refused before anything is created or started:
 another AGY version, another platform's build, a wrapper script, or a modified
 file. After AGY updates itself, isolated launches are refused until the new
